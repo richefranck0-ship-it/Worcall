@@ -17,9 +17,62 @@ const ICE_SERVERS: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
   ],
 };
+
+function optimizeOpusSdp(sdp: string, lowDataMode: boolean): string {
+  const maxBitrate = lowDataMode ? 16000 : 32000;
+  const ptime = lowDataMode ? 40 : 20;
+  const lines = sdp.split('\r\n');
+  const opusPayloads: string[] = [];
+
+  for (const line of lines) {
+    const match = line.match(/^a=rtpmap:(\d+)\s+opus\/48000/i);
+    if (match) {
+      opusPayloads.push(match[1]);
+    }
+  }
+
+  if (opusPayloads.length === 0) return sdp;
+
+  return lines
+    .map((line) => {
+      for (const pt of opusPayloads) {
+        if (line.startsWith(`a=fmtp:${pt} `)) {
+          const base = line.replace(/;?maxaveragebitrate=\d+/g, '')
+            .replace(/;?stereo=\d+/g, '')
+            .replace(/;?sprop-stereo=\d+/g, '')
+            .replace(/;?usedtx=\d+/g, '')
+            .replace(/;?ptime=\d+/g, '')
+            .replace(/;?maxptime=\d+/g, '');
+          return `${base};stereo=0;sprop-stereo=0;usedtx=1;useinbandfec=1;maxaveragebitrate=${maxBitrate};ptime=${ptime};maxptime=60`;
+        }
+      }
+      return line;
+    })
+    .join('\r\n');
+}
+
+async function applyAudioBitrateLimit(
+  pc: RTCPeerConnection,
+  lowDataMode: boolean
+) {
+  const maxBitrate = lowDataMode ? 16000 : 32000;
+  for (const sender of pc.getSenders()) {
+    if (sender.track && sender.track.kind === 'audio') {
+      try {
+        const params = sender.getParameters();
+        if (!params.encodings || params.encodings.length === 0) {
+          params.encodings = [{}];
+        }
+        params.encodings[0].maxBitrate = maxBitrate;
+        await sender.setParameters(params);
+      } catch {
+        // Ignore if browser does not allow dynamic bitrate adjustment
+      }
+    }
+  }
+}
 
 export type MicStatus = 'unknown' | 'granted' | 'denied' | 'prompt';
 
@@ -204,8 +257,10 @@ export function useWorldCall() {
           setWsConnected(true);
           setSessionConflict(null);
           heartbeatRef.current = window.setInterval(() => {
+            if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+            if (typeof document !== 'undefined' && document.hidden) return;
             sendWs({ type: 'ping' });
-          }, 25_000);
+          }, 45_000);
           return;
         }
 
@@ -343,6 +398,9 @@ export function useWorldCall() {
             clearTimeout(reconnectTimerRef.current);
           }
           reconnectTimerRef.current = window.setTimeout(async () => {
+            if (typeof navigator !== 'undefined' && !navigator.onLine) {
+              return;
+            }
             try {
               const res = await fetch('/api/device/ws-ticket', {
                 method: 'POST',
@@ -358,7 +416,7 @@ export function useWorldCall() {
             } catch {
               // Retry handled on next cycle
             }
-          }, 3000);
+          }, 5000);
         }
       };
     },
@@ -531,6 +589,8 @@ export function useWorldCall() {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
+          channelCount: 1,
+          sampleRate: audioPrefsRef.current.lowDataMode ? 16000 : 48000,
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
@@ -594,14 +654,21 @@ export function useWorldCall() {
 
       try {
         const pc = createPeerConnection(target, stream);
-        const offer = await pc.createOffer({
+        const rawOffer = await pc.createOffer({
           offerToReceiveAudio: true,
         });
-        await pc.setLocalDescription(offer);
+        const tunedOffer: RTCSessionDescriptionInit = {
+          type: rawOffer.type,
+          sdp: rawOffer.sdp
+            ? optimizeOpusSdp(rawOffer.sdp, audioPrefsRef.current.lowDataMode)
+            : rawOffer.sdp,
+        };
+        await pc.setLocalDescription(tunedOffer);
+        await applyAudioBitrateLimit(pc, audioPrefsRef.current.lowDataMode);
         sendWs({
           type: 'call:offer',
           to: target,
-          sdp: offer,
+          sdp: tunedOffer,
         });
       } catch (err) {
         console.error('Failed to initiate call:', err);
@@ -641,13 +708,20 @@ export function useWorldCall() {
       const pc = createPeerConnection(from, stream);
       await pc.setRemoteDescription(new RTCSessionDescription(offerSdp));
       await flushPendingCandidates(pc);
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
+      const rawAnswer = await pc.createAnswer();
+      const tunedAnswer: RTCSessionDescriptionInit = {
+        type: rawAnswer.type,
+        sdp: rawAnswer.sdp
+          ? optimizeOpusSdp(rawAnswer.sdp, audioPrefsRef.current.lowDataMode)
+          : rawAnswer.sdp,
+      };
+      await pc.setLocalDescription(tunedAnswer);
+      await applyAudioBitrateLimit(pc, audioPrefsRef.current.lowDataMode);
 
       sendWs({
         type: 'call:answer',
         to: from,
-        sdp: answer,
+        sdp: tunedAnswer,
       });
 
       setCallState('connected');
@@ -709,6 +783,9 @@ export function useWorldCall() {
   const updateAudioPreferences = useCallback((next: AudioPreferences) => {
     setAudioPrefs(next);
     saveAudioPreferences(next);
+    if (pcRef.current) {
+      applyAudioBitrateLimit(pcRef.current, next.lowDataMode);
+    }
   }, []);
 
   const blockNumber = useCallback(

@@ -32,4 +32,5 @@ export interface BlockedNumberItem {
 export interface AudioPreferences {
   ringtoneEnabled: boolean;
   speakerDefault: boolean;
+  lowDataMode: boolean;
 }

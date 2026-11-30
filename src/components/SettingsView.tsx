@@ -3,6 +3,7 @@ import {
   Check,
   Copy,
   Download,
+  Gauge,
   KeyRound,
   Mic,
   RefreshCw,
@@ -240,6 +241,40 @@ export function SettingsView({
               <span
                 className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition-transform ${
                   audioPrefs.speakerDefault ? 'translate-x-6' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 pt-1">
+            <div className="flex items-center gap-2.5">
+              <Gauge className="h-4 w-4 text-[#1D6BFF]" />
+              <div>
+                <span className="block text-sm font-medium text-[#071026]">
+                  Mode économie de données
+                </span>
+                <span className="block text-[11px] text-slate-500">
+                  Audio compressé 16 kbps avec silence DTX (~7 Mo/heure)
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={audioPrefs.lowDataMode}
+              onClick={() =>
+                onUpdateAudioPrefs({
+                  ...audioPrefs,
+                  lowDataMode: !audioPrefs.lowDataMode,
+                })
+              }
+              className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
+                audioPrefs.lowDataMode ? 'bg-[#1D6BFF]' : 'bg-slate-300'
+              }`}
+            >
+              <span
+                className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition-transform ${
+                  audioPrefs.lowDataMode ? 'translate-x-6' : 'translate-x-1'
                 }`}
               />
             </button>

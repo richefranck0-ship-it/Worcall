@@ -71,15 +71,24 @@ export function loadAudioPreferences(): AudioPreferences {
   try {
     const raw = localStorage.getItem(AUDIO_PREFS_KEY);
     if (!raw) {
-      return { ringtoneEnabled: true, speakerDefault: false };
+      return {
+        ringtoneEnabled: true,
+        speakerDefault: false,
+        lowDataMode: true,
+      };
     }
     const parsed = JSON.parse(raw);
     return {
       ringtoneEnabled: parsed.ringtoneEnabled !== false,
       speakerDefault: Boolean(parsed.speakerDefault),
+      lowDataMode: parsed.lowDataMode !== false,
     };
   } catch {
-    return { ringtoneEnabled: true, speakerDefault: false };
+    return {
+      ringtoneEnabled: true,
+      speakerDefault: false,
+      lowDataMode: true,
+    };
   }
 }
 
