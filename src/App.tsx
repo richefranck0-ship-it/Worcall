@@ -22,6 +22,7 @@ import { ContactsView } from './components/ContactsView.tsx';
 import { DialpadView } from './components/DialpadView.tsx';
 import { FavoritesView } from './components/FavoritesView.tsx';
 import { HistoryView } from './components/HistoryView.tsx';
+import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { useWorldCall } from './hooks/useWorldCall.ts';
 import { Contact, NavTab } from './types/worldcall.ts';
@@ -202,14 +203,24 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: User's Active Line Action */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          {/* Zone 3: Compact APK Button & User's Active Line */}
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setApkModalOpen(true)}
+              title="Télécharger l'APK Android ou installer l'application"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-[11px] font-bold text-[#071026] transition-colors hover:border-blue-200 hover:bg-blue-50 hover:text-[#1D6BFF] whitespace-nowrap shrink-0"
+            >
+              <Download className="h-3.5 w-3.5 text-[#1D6BFF]" />
+              <span>APK</span>
+            </button>
+
             <button
               type="button"
               onClick={copyMyNumber}
               disabled={!wc.worldNumber}
               title="Copier votre numéro WORLD CALL"
-              className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-[#071026] px-3 sm:px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#0A1734] whitespace-nowrap shrink-0"
+              className="inline-flex h-9 items-center gap-2 rounded-xl bg-[#071026] px-3 sm:px-3.5 text-xs font-semibold text-white transition-colors hover:bg-[#0A1734] whitespace-nowrap shrink-0"
             >
               <span
                 className={`h-2 w-2 rounded-full ${
@@ -330,15 +341,6 @@ export default function App() {
                   <span>Autoriser le microphone pour appeler</span>
                 </button>
               )}
-
-              <button
-                type="button"
-                onClick={() => setApkModalOpen(true)}
-                className="mt-3 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-blue-400/30 bg-[#11224D] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#19306A] whitespace-nowrap"
-              >
-                <Download className="h-4 w-4 text-[#3B82F6]" />
-                <span>Télécharger l’APK Android</span>
-              </button>
             </section>
 
             {/* Required Ad Slot on Home / Welcome Section (Hidden during active calls) */}
@@ -587,6 +589,8 @@ export default function App() {
         open={apkModalOpen}
         onClose={() => setApkModalOpen(false)}
       />
+
+      <OfflineIndicator />
     </div>
   );
 }

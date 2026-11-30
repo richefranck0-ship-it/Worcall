@@ -6,11 +6,7 @@ import {
   Smartphone,
   X,
 } from 'lucide-react';
-
-interface BeforeInstallPromptEvent extends Event {
-  prompt: () => Promise<void>;
-  userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
-}
+import { usePWAInstall } from '../hooks/usePWAInstall.ts';
 
 interface ApkStatus {
   available: boolean;
@@ -27,27 +23,7 @@ interface ApkDownloadModalProps {
 export function ApkDownloadModal({ open, onClose }: ApkDownloadModalProps) {
   const [apkStatus, setApkStatus] = useState<ApkStatus | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(false);
-  const [deferredPrompt, setDeferredPrompt] =
-    useState<BeforeInstallPromptEvent | null>(null);
-  const [installedNow, setInstalledNow] = useState(false);
-
-  useEffect(() => {
-    const onBeforeInstall = (e: Event) => {
-      e.preventDefault();
-      setDeferredPrompt(e as BeforeInstallPromptEvent);
-    };
-    const onInstalled = () => {
-      setInstalledNow(true);
-      setDeferredPrompt(null);
-    };
-
-    window.addEventListener('beforeinstallprompt', onBeforeInstall);
-    window.addEventListener('appinstalled', onInstalled);
-    return () => {
-      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
-      window.removeEventListener('appinstalled', onInstalled);
-    };
-  }, []);
+  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
 
   useEffect(() => {
     if (!open) return;
@@ -78,16 +54,6 @@ export function ApkDownloadModal({ open, onClose }: ApkDownloadModalProps) {
 
   if (!open) return null;
 
-  const handleInstallNativeWeb = async () => {
-    if (!deferredPrompt) return;
-    await deferredPrompt.prompt();
-    const { outcome } = await deferredPrompt.userChoice;
-    if (outcome === 'accepted') {
-      setInstalledNow(true);
-      setDeferredPrompt(null);
-    }
-  };
-
   return (
     <div
       role="dialog"
@@ -103,10 +69,10 @@ export function ApkDownloadModal({ open, onClose }: ApkDownloadModalProps) {
             </div>
             <div>
               <h3 className="text-lg font-bold text-[#071026]">
-                WORLD CALL Android (APK)
+                WORLD CALL · APK &amp; PWA
               </h3>
               <p className="text-xs text-slate-500">
-                Application mobile · Votre téléphone partout dans le monde
+                Application mobile Android et installation directe (PWA)
               </p>
             </div>
           </div>
@@ -122,15 +88,16 @@ export function ApkDownloadModal({ open, onClose }: ApkDownloadModalProps) {
         </div>
 
         <div className="mt-5 space-y-4">
+          {/* Direct APK Download Section */}
           {loadingStatus ? (
             <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 text-center text-xs text-slate-500">
-              Vérification du fichier APK...
+              Vérification du paquet APK...
             </div>
           ) : apkStatus?.available && apkStatus.downloadUrl ? (
             <div className="rounded-2xl border border-blue-200 bg-blue-50/70 p-4 space-y-3">
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="font-bold text-[#071026]">
-                  {apkStatus.fileName}
+                  Paquet Android ({apkStatus.fileName})
                 </span>
                 <span className="font-mono text-slate-600">
                   v{apkStatus.version}
@@ -142,59 +109,64 @@ export function ApkDownloadModal({ open, onClose }: ApkDownloadModalProps) {
                 className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-[#1D6BFF] px-4 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-[#1557D6]"
               >
                 <Download className="h-4 w-4" />
-                <span>Télécharger le fichier APK</span>
+                <span>Télécharger l’APK</span>
                 <ExternalLink className="h-3.5 w-3.5 opacity-80" />
               </a>
-              <p className="text-[11px] leading-relaxed text-slate-600">
-                Une fois téléchargé, ouvrez le fichier APK sur votre téléphone Android et autorisez l’installation depuis votre navigateur.
-              </p>
             </div>
           ) : (
-            <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+            <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 space-y-1.5">
               <p className="text-xs font-bold text-[#071026]">
-                Installer WORLD CALL directement sur Android
+                Fichier APK dédié
               </p>
-              <p className="text-xs leading-relaxed text-slate-600">
-                Aucun paquet <span className="font-mono">.apk</span> externe n’est encore hébergé sur ce serveur, mais vous pouvez installer l’application Android plein écran immédiatement sans téléchargement lourd :
-              </p>
-
-              {installedNow ? (
-                <div className="flex items-center gap-2 rounded-xl bg-emerald-50 px-3 py-2.5 text-xs font-semibold text-emerald-700">
-                  <CheckCircle2 className="h-4 w-4 shrink-0" />
-                  <span>Application WORLD CALL installée sur cet appareil.</span>
-                </div>
-              ) : deferredPrompt ? (
-                <button
-                  type="button"
-                  onClick={handleInstallNativeWeb}
-                  className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-[#1D6BFF] px-4 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-[#1557D6]"
-                >
-                  <Download className="h-4 w-4" />
-                  <span>Installer sur cet appareil</span>
-                </button>
-              ) : (
-                <ol className="space-y-1.5 rounded-xl bg-white p-3 text-xs text-slate-700 border border-slate-200/80">
-                  <li>
-                    1. Ouvrez WORLD CALL dans <strong>Chrome sur Android</strong>.
-                  </li>
-                  <li>
-                    2. Appuyez sur le menu <strong>⋮</strong> en haut à droite, puis sélectionnez{' '}
-                    <strong>« Installer l’application »</strong> ou{' '}
-                    <strong>« Ajouter à l’écran d’accueil »</strong>.
-                  </li>
-                  <li>
-                    3. Votre numéro WORLD CALL et vos contacts restent enregistrés automatiquement.
-                  </li>
-                </ol>
-              )}
-
-              <p className="text-[11px] text-slate-500">
-                Administrateur : pour distribuer un paquet compilé, définissez{' '}
-                <span className="font-mono text-slate-700">ANDROID_APK_URL</span>{' '}
-                ou placez <span className="font-mono text-slate-700">public/world-call.apk</span>.
+              <p className="text-xs text-slate-600">
+                Aucun fichier <span className="font-mono">.apk</span> n’est encore attaché sur le serveur (variable{' '}
+                <span className="font-mono">ANDROID_APK_URL</span> ou{' '}
+                <span className="font-mono">public/world-call.apk</span>). Utilisez l’installation PWA ci-dessous pour installer l’application immédiatement sur votre téléphone.
               </p>
             </div>
           )}
+
+          {/* PWA Native Install Section */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
+            <p className="text-xs font-bold text-[#071026]">
+              Installation rapide sur mobile (PWA)
+            </p>
+
+            {isInstalled ? (
+              <div className="flex items-center gap-2 rounded-xl bg-emerald-50 px-3 py-2.5 text-xs font-semibold text-emerald-700">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>WORLD CALL est déjà installée sur cet appareil.</span>
+              </div>
+            ) : isInstallable ? (
+              <button
+                type="button"
+                onClick={install}
+                className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-[#071026] px-4 py-2.5 text-sm font-bold text-white hover:bg-[#0A1734]"
+              >
+                <Download className="h-4 w-4 text-[#3B82F6]" />
+                <span>Installer l’application maintenant</span>
+              </button>
+            ) : isIOS ? (
+              <ol className="space-y-1.5 rounded-xl bg-slate-50 p-3 text-xs text-slate-700">
+                <li>
+                  1. Appuyez sur le bouton <strong>Partager</strong> dans Safari.
+                </li>
+                <li>
+                  2. Sélectionnez <strong>« Sur l’écran d’accueil »</strong>.
+                </li>
+              </ol>
+            ) : (
+              <ol className="space-y-1.5 rounded-xl bg-slate-50 p-3 text-xs text-slate-700">
+                <li>
+                  1. Ouvrez le menu <strong>⋮</strong> de Chrome sur Android.
+                </li>
+                <li>
+                  2. Appuyez sur <strong>« Installer l’application »</strong> ou{' '}
+                  <strong>« Ajouter à l’écran d’accueil »</strong>.
+                </li>
+              </ol>
+            )}
+          </div>
         </div>
 
         <div className="mt-5 flex justify-end">

@@ -430,10 +430,10 @@ export function SettingsView({
             </div>
             <div>
               <h3 className="text-sm font-bold text-[#071026]">
-                Application Android (APK)
+                Application mobile (APK &amp; PWA)
               </h3>
               <p className="text-xs text-slate-500">
-                Téléchargez l’APK ou installez WORLD CALL sur votre téléphone Android
+                Téléchargez l’APK Android ou installez WORLD CALL en application PWA
               </p>
             </div>
           </div>
@@ -443,7 +443,7 @@ export function SettingsView({
             className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#1D6BFF] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1557D6] whitespace-nowrap shrink-0"
           >
             <Download className="h-4 w-4" />
-            <span>Télécharger l’APK</span>
+            <span>Télécharger / Installer</span>
           </button>
         </div>
       </section>
