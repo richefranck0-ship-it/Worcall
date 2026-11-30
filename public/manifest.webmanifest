@@ -1,0 +1,19 @@
+{
+  "id": "/",
+  "name": "WORLD CALL",
+  "short_name": "WORLD CALL",
+  "description": "Votre téléphone, partout dans le monde. Appels vocaux gratuits via Internet.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#071026",
+  "background_color": "#071026",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "name": "WORLD CALL",
+  "description": "Votre téléphone, partout dans le monde. Service de téléphonie Internet gratuit avec appels vocaux WebRTC en temps réel.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
