@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       app_url:
-        description: "URL HTTPS de WORLD CALL"
+        description: "URL de NETCALL"
         required: true
-        default: "https://ais-pre-xtlmptk6gps5agqbpnkmqd-590050011414.europe-west1.run.app"
+        default: "https://netcall.ai.studio"
 
   push:
     branches:
@@ -31,9 +31,11 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
-
-      - name: Install Android SDK packages
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        with:
+          packages: |
+            platform-tools
+            platforms;android-35
+            build-tools;35.0.0
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -48,25 +50,25 @@ jobs:
             -alias worldcall \
             -storepass worldcall2026 \
             -keypass worldcall2026 \
-            -dname "CN=WORLD CALL, O=WORLD CALL, C=FR"
+            -dname "CN=NETCALL, O=NETCALL, C=FR"
 
-      - name: Compile signed Release APK
+      - name: Compile Android APK
         working-directory: android
         env:
-          WORLDCALL_URL: ${{ github.event.inputs.app_url || vars.WORLDCALL_APP_URL || 'https://ais-pre-xtlmptk6gps5agqbpnkmqd-590050011414.europe-west1.run.app' }}
+          WORLDCALL_URL: ${{ github.event.inputs.app_url || 'https://netcall.ai.studio' }}
           WORLDCALL_KEYSTORE_PATH: ${{ runner.temp }}/worldcall-release.jks
           WORLDCALL_KEYSTORE_PASSWORD: worldcall2026
           WORLDCALL_KEY_ALIAS: worldcall
           WORLDCALL_KEY_PASSWORD: worldcall2026
         run: gradle assembleRelease --no-daemon
 
-      - name: Prepare WORLD-CALL.apk
+      - name: Prepare NETCALL APK
         run: |
-          cp android/app/build/outputs/apk/release/app-release.apk WORLD-CALL.apk
+          cp android/app/build/outputs/apk/release/app-release.apk NETCALL.apk
 
-      - name: Upload WORLD-CALL.apk artifact
+      - name: Upload NETCALL APK
         uses: actions/upload-artifact@v4
         with:
-          name: WORLD-CALL-APK
-          path: WORLD-CALL.apk
+          name: NETCALL-APK
+          path: NETCALL.apk
           retention-days: 90
