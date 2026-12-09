@@ -5,10 +5,12 @@ import {
   ArrowLeft,
   Ban,
   CheckCircle2,
+  Flag,
   LogOut,
   PhoneCall,
   PowerOff,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   Trash2,
@@ -44,6 +46,7 @@ interface AdminOverview {
 interface AdminUserRow {
   id: number;
   worldNumber: string;
+  mobileNumber: string | null;
   sequenceNum: number;
   isSuspended: boolean;
   isOnline: boolean;
@@ -62,6 +65,15 @@ interface AdminCallRow {
   durationSeconds: number;
 }
 
+interface AdminReportRow {
+  id: number;
+  reporterNumber: string;
+  reportedNumber: string;
+  reason: string;
+  details: string | null;
+  createdAt: string;
+}
+
 export function AdminDashboard({ onBackToPhone }: AdminDashboardProps) {
   const [fbUser, setFbUser] = useState<User | null>(null);
   const [idToken, setIdToken] = useState<string | null>(null);
@@ -71,9 +83,13 @@ export function AdminDashboard({ onBackToPhone }: AdminDashboardProps) {
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [usersList, setUsersList] = useState<AdminUserRow[]>([]);
   const [callsList, setCallsList] = useState<AdminCallRow[]>([]);
+  const [reportsList, setReportsList] = useState<AdminReportRow[]>([]);
   const [dataError, setDataError] = useState<string | null>(null);
   const [loadingData, setLoadingData] = useState(false);
   const [search, setSearch] = useState('');
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const [resetNotice, setResetNotice] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
 
@@ -100,10 +116,11 @@ export function AdminDashboard({ onBackToPhone }: AdminDashboardProps) {
     setDataError(null);
     try {
       const headers = { Authorization: `Bearer ${token}` };
-      const [ovRes, usrRes, callRes] = await Promise.all([
+      const [ovRes, usrRes, callRes, repRes] = await Promise.all([
         fetch('/api/admin/overview', { headers }),
         fetch('/api/admin/users', { headers }),
         fetch('/api/admin/calls', { headers }),
+        fetch('/api/admin/reports', { headers }),
       ]);
 
       if (!ovRes.ok) {
@@ -115,15 +132,17 @@ export function AdminDashboard({ onBackToPhone }: AdminDashboardProps) {
         return;
       }
 
-      const [ovData, usrData, callData] = await Promise.all([
+      const [ovData, usrData, callData, repData] = await Promise.all([
         ovRes.json(),
         usrRes.json(),
         callRes.json(),
+        repRes.json(),
       ]);
 
       setOverview(ovData);
       setUsersList(Array.isArray(usrData.users) ? usrData.users : []);
       setCallsList(Array.isArray(callData.calls) ? callData.calls : []);
+      setReportsList(Array.isArray(repData.reports) ? repData.reports : []);
     } catch {
       setDataError('Impossible de charger les données d’administration.');
     } finally {
@@ -252,10 +271,39 @@ export function AdminDashboard({ onBackToPhone }: AdminDashboardProps) {
     loadAdminData(idToken);
   };
 
+  const handleResetAll = async () => {
+    if (!idToken || resetting) return;
+    setResetting(true);
+    setResetNotice(null);
+    try {
+      const res = await fetch('/api/admin/reset-all', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (res.ok) {
+        setConfirmReset(false);
+        setResetNotice(
+          'Tous les numéros liés, contacts et journaux ont été remis à zéro.'
+        );
+        await loadAdminData(idToken);
+      } else {
+        setResetNotice('Impossible de réinitialiser les données.');
+      }
+    } catch {
+      setResetNotice('Erreur réseau lors de la réinitialisation.');
+    } finally {
+      setResetting(false);
+    }
+  };
+
   const filteredUsers = useMemo(() => {
     const q = search.trim().toUpperCase();
     if (!q) return usersList;
-    return usersList.filter((u) => u.worldNumber.includes(q));
+    return usersList.filter(
+      (u) =>
+        u.worldNumber.includes(q) ||
+        (u.mobileNumber && u.mobileNumber.toUpperCase().includes(q))
+    );
   }, [search, usersList]);
 
   return (
@@ -273,7 +321,7 @@ export function AdminDashboard({ onBackToPhone }: AdminDashboardProps) {
               <span>Téléphone</span>
             </button>
             <h1 className="truncate text-base sm:text-lg font-bold text-[#071026]">
-              WORLD CALL · Console Administrateur
+              NETCALL · Console Administrateur
             </h1>
           </div>
 
@@ -342,26 +390,69 @@ export function AdminDashboard({ onBackToPhone }: AdminDashboardProps) {
           </div>
         ) : (
           <div className="space-y-6">
-            {/* Refresh Header */}
+            {/* Refresh & Reset Header */}
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-xs font-medium text-slate-600">
                 <span className="inline-block h-2 w-2 rounded-full bg-emerald-500" />
                 <span>Flux temps réel actif</span>
               </div>
-              <button
-                type="button"
-                onClick={() => loadAdminData(idToken)}
-                disabled={loadingData}
-                className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-[#071026] hover:bg-slate-50"
-              >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 text-[#1D6BFF] ${
-                    loadingData ? 'animate-spin' : ''
-                  }`}
-                />
-                <span>Actualiser</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {!confirmReset ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmReset(true);
+                      setResetNotice(null);
+                    }}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-red-200 bg-white px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-50"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>Tout remettre à zéro</span>
+                  </button>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-red-300 bg-red-50 px-2.5 py-1.5">
+                    <span className="text-[11px] font-semibold text-red-800">
+                      Supprimer tous les numéros et historiques ?
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleResetAll}
+                      disabled={resetting}
+                      className="min-h-[32px] rounded-lg bg-red-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                    >
+                      {resetting ? 'Suppression...' : 'Confirmer'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmReset(false)}
+                      disabled={resetting}
+                      className="min-h-[32px] rounded-lg border border-red-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      Annuler
+                    </button>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => loadAdminData(idToken)}
+                  disabled={loadingData}
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-[#071026] hover:bg-slate-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 text-[#1D6BFF] ${
+                      loadingData ? 'animate-spin' : ''
+                    }`}
+                  />
+                  <span>Actualiser</span>
+                </button>
+              </div>
             </div>
+
+            {resetNotice && (
+              <div className="rounded-2xl border border-blue-200 bg-blue-50 px-4 py-3 text-xs font-semibold text-[#071026]">
+                {resetNotice}
+              </div>
+            )}
 
             {/* Real-Time KPI Grid */}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -481,8 +572,15 @@ export function AdminDashboard({ onBackToPhone }: AdminDashboardProps) {
                   <tbody className="divide-y divide-slate-100">
                     {filteredUsers.map((u) => (
                       <tr key={u.id} className="hover:bg-slate-50/70">
-                        <td className="px-5 py-3 font-mono text-sm font-bold text-[#071026] tabular-nums">
-                          {u.worldNumber}
+                        <td className="px-5 py-3">
+                          <div className="font-mono text-sm font-bold text-[#071026] tabular-nums">
+                            {u.mobileNumber || u.worldNumber}
+                          </div>
+                          {u.mobileNumber && (
+                            <div className="font-mono text-[11px] text-slate-400 tabular-nums">
+                              {u.worldNumber}
+                            </div>
+                          )}
                         </td>
                         <td className="px-4 py-3">
                           {u.isSuspended ? (
@@ -606,6 +704,62 @@ export function AdminDashboard({ onBackToPhone }: AdminDashboardProps) {
                           className="px-5 py-8 text-center text-xs text-slate-500"
                         >
                           Aucun appel enregistré pour le moment.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            {/* Abuse Reports Moderation Section */}
+            <section className="rounded-3xl border border-slate-200/80 bg-white overflow-hidden">
+              <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
+                <div className="flex items-center gap-2">
+                  <Flag className="h-4 w-4 text-red-600" />
+                  <h2 className="text-base font-bold text-[#071026]">
+                    Signalements d’abus ({reportsList.length})
+                  </h2>
+                </div>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-slate-100 bg-slate-50 text-slate-500">
+                    <tr>
+                      <th className="px-5 py-3 font-semibold">Signalé par</th>
+                      <th className="px-4 py-3 font-semibold">Cible</th>
+                      <th className="px-4 py-3 font-semibold">Motif</th>
+                      <th className="px-4 py-3 font-semibold">Détails</th>
+                      <th className="px-5 py-3 font-semibold text-right">Date</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {reportsList.map((rep) => (
+                      <tr key={rep.id} className="hover:bg-slate-50/70">
+                        <td className="px-5 py-3 font-mono font-semibold text-[#071026] tabular-nums">
+                          {rep.reporterNumber}
+                        </td>
+                        <td className="px-4 py-3 font-mono font-semibold text-red-700 tabular-nums">
+                          {rep.reportedNumber}
+                        </td>
+                        <td className="px-4 py-3 font-semibold text-slate-700">
+                          {rep.reason}
+                        </td>
+                        <td className="px-4 py-3 text-slate-500 max-w-xs truncate">
+                          {rep.details || '—'}
+                        </td>
+                        <td className="px-5 py-3 text-right text-slate-500 tabular-nums">
+                          {formatFrenchDateTime(rep.createdAt)}
+                        </td>
+                      </tr>
+                    ))}
+                    {reportsList.length === 0 && (
+                      <tr>
+                        <td
+                          colSpan={5}
+                          className="px-5 py-8 text-center text-xs text-slate-500"
+                        >
+                          Aucun signalement d’abus enregistré.
                         </td>
                       </tr>
                     )}

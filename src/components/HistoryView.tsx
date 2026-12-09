@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
+  Flag,
   Phone,
   PhoneIncoming,
   PhoneMissed,
@@ -12,45 +13,53 @@ import { CallLogItem, Contact } from '../types/worldcall.ts';
 import {
   formatDuration,
   formatFrenchDateTime,
-  normalizeWorldNumber,
+  numbersMatch,
 } from '../utils/storage.ts';
 import { AdSlot } from './AdSlot.tsx';
+
+export type HistoryFilter = 'all' | 'incoming' | 'outgoing' | 'missed';
 
 interface HistoryViewProps {
   myWorldNumber: string | null;
   calls: CallLogItem[];
   contacts: Contact[];
+  initialFilter?: HistoryFilter;
   onRefresh: () => void;
+  onMarkSeen: () => void;
   onCall: (number: string) => void;
   onSaveContact: (number: string) => void;
   onBlockNumber: (number: string) => void;
+  onReportNumber: (number: string) => void;
 }
-
-type HistoryFilter = 'all' | 'incoming' | 'outgoing' | 'missed';
 
 export function HistoryView({
   myWorldNumber,
   calls,
   contacts,
+  initialFilter = 'all',
   onRefresh,
+  onMarkSeen,
   onCall,
   onSaveContact,
   onBlockNumber,
+  onReportNumber,
 }: HistoryViewProps) {
-  const [filter, setFilter] = useState<HistoryFilter>('all');
+  const [filter, setFilter] = useState<HistoryFilter>(initialFilter);
 
-  const contactByNumber = useMemo(() => {
-    const map = new Map<string, Contact>();
-    for (const c of contacts) {
-      map.set(normalizeWorldNumber(c.number), c);
-    }
-    return map;
-  }, [contacts]);
+  useEffect(() => {
+    setFilter(initialFilter);
+  }, [initialFilter]);
+
+  useEffect(() => {
+    onMarkSeen();
+  }, [calls.length, onMarkSeen]);
 
   const enrichedCalls = useMemo(() => {
     return calls.map((call) => {
       const isOutgoing = call.callerNumber === myWorldNumber;
-      const peer = isOutgoing ? call.calleeNumber : call.callerNumber;
+      const peerWorld = isOutgoing ? call.calleeNumber : call.callerNumber;
+      const peerMobile = isOutgoing ? call.calleeMobile : call.callerMobile;
+      const peer = peerMobile || peerWorld;
       const isMissed =
         call.status === 'missed' ||
         call.status === 'rejected' ||
@@ -59,7 +68,12 @@ export function HistoryView({
       const direction: 'incoming' | 'outgoing' = isOutgoing
         ? 'outgoing'
         : 'incoming';
-      const contact = contactByNumber.get(normalizeWorldNumber(peer)) || null;
+      const contact =
+        contacts.find(
+          (c) =>
+            numbersMatch(c.number, peerMobile) ||
+            numbersMatch(c.number, peerWorld)
+        ) || null;
 
       return {
         ...call,
@@ -69,7 +83,14 @@ export function HistoryView({
         contact,
       };
     });
-  }, [calls, contactByNumber, myWorldNumber]);
+  }, [calls, contacts, myWorldNumber]);
+
+  const missedIncomingCount = useMemo(
+    () =>
+      enrichedCalls.filter((c) => c.isMissed && c.direction === 'incoming')
+        .length,
+    [enrichedCalls]
+  );
 
   const filteredCalls = useMemo(() => {
     if (filter === 'all') return enrichedCalls;
@@ -99,8 +120,8 @@ export function HistoryView({
         <div>
           <h2 className="text-xl font-bold text-[#071026]">Historique</h2>
           <p className="text-xs text-slate-500">
-            Appels entrants, sortants et manqués · {calls.length} appel
-            {calls.length > 1 ? 's' : ''}
+            {calls.length} appel{calls.length > 1 ? 's' : ''} ·{' '}
+            {missedIncomingCount} manqué{missedIncomingCount > 1 ? 's' : ''}
           </p>
         </div>
 
@@ -122,7 +143,13 @@ export function HistoryView({
             { id: 'all', label: 'Tous' },
             { id: 'incoming', label: 'Entrants' },
             { id: 'outgoing', label: 'Sortants' },
-            { id: 'missed', label: 'Manqués' },
+            {
+              id: 'missed',
+              label:
+                missedIncomingCount > 0
+                  ? `Manqués (${missedIncomingCount})`
+                  : 'Manqués',
+            },
           ] as const
         ).map((tab) => (
           <button
@@ -226,6 +253,16 @@ export function HistoryView({
                         <UserPlus className="h-4 w-4" />
                       </button>
                     )}
+
+                    <button
+                      type="button"
+                      onClick={() => onReportNumber(call.peer)}
+                      aria-label="Signaler ce numéro"
+                      title="Signaler ce numéro"
+                      className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-slate-400 hover:bg-amber-50 hover:text-amber-600"
+                    >
+                      <Flag className="h-4 w-4" />
+                    </button>
 
                     <button
                       type="button"

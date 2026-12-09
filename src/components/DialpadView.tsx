@@ -1,8 +1,12 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Delete, Phone, UserPlus, ChevronDown, ChevronUp } from 'lucide-react';
-import { Contact } from '../types/worldcall.ts';
+import { Contact, DialTargetStatus } from '../types/worldcall.ts';
 import { soundEngine } from '../utils/audio.ts';
-import { isValidWorldNumber, normalizeWorldNumber } from '../utils/storage.ts';
+import {
+  isValidDialTarget,
+  normalizeDialTarget,
+  numbersMatch,
+} from '../utils/storage.ts';
 import { AdSlot } from './AdSlot.tsx';
 
 interface DialpadViewProps {
@@ -11,6 +15,7 @@ interface DialpadViewProps {
   contacts: Contact[];
   onCall: (targetNumber: string) => void;
   onQuickSaveContact: (number: string) => void;
+  onCheckTarget?: (target: string) => Promise<DialTargetStatus | null>;
 }
 
 const DIAL_KEYS = [
@@ -31,50 +36,98 @@ const DIAL_KEYS = [
 const QUICK_LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
 
 export function DialpadView({
+  myWorldNumber,
   wsConnected,
   contacts,
   onCall,
   onQuickSaveContact,
+  onCheckTarget,
 }: DialpadViewProps) {
   const [dialValue, setDialValue] = useState('');
-  const [showAllLetters, setShowAllLetters] = useState(false);
+  const [showLetters, setShowLetters] = useState(false);
+  const [targetLookup, setTargetLookup] = useState<{
+    target: string;
+    status: DialTargetStatus | null;
+  } | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressFiredRef = useRef(false);
 
-  const normalized = normalizeWorldNumber(dialValue);
-  const canCall = isValidWorldNumber(normalized) && wsConnected;
+  const normalized = normalizeDialTarget(dialValue);
+  const isTargetValid = isValidDialTarget(normalized);
+  const canCall = isTargetValid && wsConnected;
+
+  useEffect(() => {
+    if (!onCheckTarget || !isTargetValid || !wsConnected) {
+      setTargetLookup(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      const result = await onCheckTarget(normalized);
+      if (!cancelled) {
+        setTargetLookup({ target: normalized, status: result });
+      }
+    }, 320);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [isTargetValid, normalized, onCheckTarget, wsConnected]);
+
+  const activeTargetStatus =
+    targetLookup && targetLookup.target === normalized
+      ? targetLookup.status
+      : null;
 
   const matchedContact = useMemo(() => {
     if (!normalized) return null;
-    return (
-      contacts.find((c) => normalizeWorldNumber(c.number) === normalized) ||
-      null
-    );
+    return contacts.find((c) => numbersMatch(c.number, normalized)) || null;
   }, [contacts, normalized]);
 
   const suggestedMatches = useMemo(() => {
     if (normalized.length < 2 || matchedContact) return [];
+    const q = dialValue.trim().toLowerCase();
     return contacts
       .filter(
         (c) =>
-          normalizeWorldNumber(c.number).includes(normalized) ||
-          c.name.toLowerCase().includes(dialValue.trim().toLowerCase())
+          normalizeDialTarget(c.number).includes(normalized) ||
+          c.name.toLowerCase().includes(q)
       )
       .slice(0, 3);
   }, [contacts, dialValue, matchedContact, normalized]);
 
   const appendChar = (char: string) => {
-    soundEngine.playDtmf(char);
+    soundEngine.playDtmf(char === '+' ? '0' : char);
     setDialValue((prev) => {
-      if (prev.length >= 12) return prev;
-      // If appending a letter, replace trailing letter or append at end
+      if (prev.length >= 16) return prev;
+      if (char === '+') {
+        if (prev.length === 0) return '+';
+        return prev;
+      }
       if (/^[A-Z]$/.test(char)) {
+        if (prev.startsWith('+')) return prev;
         const withoutTrailingLetter = prev.replace(/[A-Z]+$/, '');
         return `${withoutTrailingLetter}${char}`;
       }
       if (char === '*' || char === '#') return prev;
-      // Only allow digits before any trailing letter
       const cleanDigits = prev.replace(/[A-Z]+$/, '');
       return `${cleanDigits}${char}`;
     });
+  };
+
+  const handleZeroPointerDown = () => {
+    longPressFiredRef.current = false;
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressFiredRef.current = true;
+      appendChar('+');
+    }, 450);
+  };
+
+  const handleZeroPointerUp = () => {
+    if (longPressTimerRef.current !== null) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
   };
 
   const handleBackspace = () => {
@@ -91,9 +144,9 @@ export function DialpadView({
       <div className="w-full rounded-3xl border border-slate-200/80 bg-white p-5 shadow-sm">
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-medium text-slate-500">
-            Numéro WORLD CALL à composer
+            Numéro portable à composer
           </span>
-          {normalized.length > 0 && !matchedContact && isValidWorldNumber(normalized) && (
+          {normalized.length > 0 && !matchedContact && isTargetValid && (
             <button
               type="button"
               onClick={() => onQuickSaveContact(normalized)}
@@ -106,23 +159,38 @@ export function DialpadView({
         </div>
 
         <div className="mt-2 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => appendChar('+')}
+            disabled={dialValue.length > 0}
+            aria-label="Ajouter l'indicatif +"
+            title="Ajouter + pour un numéro international"
+            className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl bg-slate-100 font-mono text-lg font-bold text-[#071026] transition-colors hover:bg-blue-50 hover:text-[#1D6BFF] disabled:opacity-40"
+          >
+            +
+          </button>
+
           <input
-            type="text"
+            type="tel"
             value={dialValue}
             onChange={(e) => {
-              const next = e.target.value.toUpperCase().replace(/[^0-9A-Z]/g, '');
-              if (next.length <= 12) setDialValue(next);
+              const raw = e.target.value.toUpperCase().replace(/[^0-9A-Z+]/g, '');
+              const cleaned = raw.startsWith('+')
+                ? `+${raw.slice(1).replace(/[+A-Z]/g, '')}`
+                : raw.replace(/\+/g, '');
+              if (cleaned.length <= 16) setDialValue(cleaned);
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && canCall) {
                 onCall(normalized);
               }
             }}
-            placeholder="Ex : 100002B"
-            aria-label="Saisir un numéro WORLD CALL"
-            className="w-full bg-transparent text-center font-mono text-3xl sm:text-4xl font-bold tracking-wider text-[#071026] placeholder:text-slate-300 focus:outline-none tabular-nums"
+            placeholder="+33 6 12 34 56 78"
+            aria-label="Saisir un numéro de téléphone portable"
+            className="w-full min-w-0 bg-transparent text-center font-mono text-2xl sm:text-3xl font-bold tracking-wide text-[#071026] placeholder:text-slate-300 focus:outline-none tabular-nums"
           />
-          {dialValue.length > 0 && (
+
+          {dialValue.length > 0 ? (
             <button
               type="button"
               onClick={handleBackspace}
@@ -133,23 +201,68 @@ export function DialpadView({
             >
               <Delete className="h-5 w-5" />
             </button>
+          ) : (
+            <div className="min-w-[44px] shrink-0" />
           )}
         </div>
 
-        <div className="mt-2 min-h-[24px] text-center">
-          {matchedContact ? (
+        <div className="mt-2 min-h-[24px] text-center space-y-0.5">
+          {matchedContact && (
             <p className="text-sm font-semibold text-[#1D6BFF]">
               {matchedContact.name}
             </p>
-          ) : normalized.length > 0 && !isValidWorldNumber(normalized) ? (
-            <p className="text-xs text-slate-500">
-              Composez les chiffres puis sélectionnez la lettre finale (ex. 100002B)
-            </p>
-          ) : (
-            <p className="text-xs text-slate-400">
-              Appels vocaux gratuits en haute définition via Internet
-            </p>
           )}
+          {activeTargetStatus ? (
+            activeTargetStatus.exists ? (
+              activeTargetStatus.worldNumber === myWorldNumber ? (
+                <p className="text-xs font-medium text-amber-600">
+                  C’est votre propre numéro
+                </p>
+              ) : activeTargetStatus.isSuspended ? (
+                <p className="text-xs font-medium text-red-600">
+                  Ce numéro est temporairement indisponible
+                </p>
+              ) : activeTargetStatus.isFriend ? (
+                <p
+                  className={`inline-flex items-center justify-center gap-1.5 text-xs font-semibold ${
+                    activeTargetStatus.isOnline
+                      ? 'text-emerald-600'
+                      : 'text-slate-500'
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      activeTargetStatus.isOnline ? 'bg-emerald-500' : 'bg-slate-400'
+                    }`}
+                  />
+                  {activeTargetStatus.isBusy
+                    ? 'Ami NETCALL · Ligne occupée'
+                    : activeTargetStatus.isOnline
+                      ? 'Ami NETCALL · En ligne'
+                      : 'Ami NETCALL · Statut hors ligne ou masqué'}
+                </p>
+              ) : (
+                <p className="inline-flex items-center justify-center gap-1.5 text-xs font-semibold text-[#1D6BFF]">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#1D6BFF]" />
+                  {activeTargetStatus.isVerified
+                    ? 'Utilisateur NETCALL vérifié'
+                    : 'Utilisateur NETCALL'}
+                </p>
+              )
+            ) : (
+              <p className="text-xs font-medium text-slate-500">
+                Ce numéro n’utilise pas NETCALL (appels NETCALL uniquement)
+              </p>
+            )
+          ) : !matchedContact && normalized.length > 0 && !isTargetValid ? (
+            <p className="text-xs text-slate-500">
+              Composez un numéro NETCALL complet (ex. +33612345678)
+            </p>
+          ) : !matchedContact ? (
+            <p className="text-xs text-slate-400">
+              Appels vocaux NETCALL via Internet · Maintenez 0 pour +
+            </p>
+          ) : null}
         </div>
 
         {/* Contact Suggestions while dialing */}
@@ -173,45 +286,31 @@ export function DialpadView({
           </div>
         )}
 
-        {/* Quick Final Letter Selector (Essential for WORLD CALL numbers like 100001A) */}
-        <div className="mt-4 border-t border-slate-100 pt-3">
-          <div className="flex items-center justify-between gap-2 mb-2">
-            <span className="text-xs font-medium text-slate-500">
-              Lettre finale du numéro
-            </span>
-            <button
-              type="button"
-              onClick={() => setShowAllLetters((v) => !v)}
-              className="inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2 text-xs font-semibold text-[#1D6BFF] hover:bg-blue-50 whitespace-nowrap shrink-0"
-            >
-              {showAllLetters ? (
-                <>
-                  Réduire <ChevronUp className="h-3.5 w-3.5" />
-                </>
-              ) : (
-                <>
-                  Toutes (A–Z) <ChevronDown className="h-3.5 w-3.5" />
-                </>
-              )}
-            </button>
-          </div>
-
-          <div
-            className={
-              showAllLetters
-                ? 'grid grid-cols-7 sm:grid-cols-9 gap-1.5'
-                : 'flex items-center gap-1.5 overflow-x-auto pb-1'
-            }
+        {/* Optional WORLD CALL A-Z Suffix Selector (collapsed by default) */}
+        <div className="mt-3 border-t border-slate-100 pt-2.5 flex flex-col items-center">
+          <button
+            type="button"
+            onClick={() => setShowLetters((v) => !v)}
+            className="inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-slate-500 hover:bg-slate-50 hover:text-[#1D6BFF]"
           >
-            {(showAllLetters ? QUICK_LETTERS : QUICK_LETTERS.slice(0, 8)).map(
-              (letter) => {
+            <span>Composer un code interne (A–Z)</span>
+            {showLetters ? (
+              <ChevronUp className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5" />
+            )}
+          </button>
+
+          {showLetters && (
+            <div className="mt-2.5 grid w-full grid-cols-7 sm:grid-cols-9 gap-1.5">
+              {QUICK_LETTERS.map((letter) => {
                 const isSelected = normalized.endsWith(letter);
                 return (
                   <button
                     key={letter}
                     type="button"
                     onClick={() => appendChar(letter)}
-                    className={`flex min-h-[40px] min-w-[40px] shrink-0 items-center justify-center rounded-xl font-mono text-sm font-bold transition-all active:scale-95 ${
+                    className={`flex min-h-[38px] items-center justify-center rounded-xl font-mono text-sm font-bold transition-all active:scale-95 ${
                       isSelected
                         ? 'bg-[#1D6BFF] text-white shadow-sm'
                         : 'bg-slate-100 text-[#071026] hover:bg-blue-50 hover:text-[#1D6BFF]'
@@ -220,31 +319,43 @@ export function DialpadView({
                     {letter}
                   </button>
                 );
-              }
-            )}
-          </div>
+              })}
+            </div>
+          )}
         </div>
       </div>
 
       {/* Android Numeric Keypad */}
       <div className="mt-5 grid w-full max-w-[340px] grid-cols-3 gap-3.5 sm:gap-4">
-        {DIAL_KEYS.map((item) => (
-          <button
-            key={item.digit}
-            type="button"
-            onClick={() => appendChar(item.digit)}
-            className="group flex h-[64px] sm:h-[68px] flex-col items-center justify-center rounded-full border border-slate-200/80 bg-white text-[#071026] shadow-xs transition-all duration-150 hover:border-blue-200 hover:bg-blue-50/70 active:scale-95 active:bg-[#1D6BFF] active:text-white"
-          >
-            <span className="font-mono text-2xl font-bold leading-none tabular-nums">
-              {item.digit}
-            </span>
-            {item.sub && (
-              <span className="mt-1 text-[10px] font-semibold tracking-widest text-slate-400 group-active:text-blue-100">
-                {item.sub}
+        {DIAL_KEYS.map((item) => {
+          const isZero = item.digit === '0';
+          return (
+            <button
+              key={item.digit}
+              type="button"
+              onPointerDown={isZero ? handleZeroPointerDown : undefined}
+              onPointerUp={isZero ? handleZeroPointerUp : undefined}
+              onPointerLeave={isZero ? handleZeroPointerUp : undefined}
+              onClick={() => {
+                if (isZero && longPressFiredRef.current) {
+                  longPressFiredRef.current = false;
+                  return;
+                }
+                appendChar(item.digit);
+              }}
+              className="group flex h-[64px] sm:h-[68px] flex-col items-center justify-center rounded-full border border-slate-200/80 bg-white text-[#071026] shadow-xs transition-all duration-150 hover:border-blue-200 hover:bg-blue-50/70 active:scale-95 active:bg-[#1D6BFF] active:text-white"
+            >
+              <span className="font-mono text-2xl font-bold leading-none tabular-nums">
+                {item.digit}
               </span>
-            )}
-          </button>
-        ))}
+              {item.sub && (
+                <span className="mt-1 text-[10px] font-semibold tracking-widest text-slate-400 group-active:text-blue-100">
+                  {item.sub}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
       {/* Primary Call CTA */}
@@ -271,3 +382,4 @@ export function DialpadView({
     </div>
   );
 }
+

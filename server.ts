@@ -4,30 +4,58 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import express, { Request, Response } from 'express';
+import express from 'express';
+import type { Request, Response } from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   addBlockedNumber,
+  applyReferralForAccount,
+  bulkImportContactsForOwner,
+  createAbuseReport,
   createCallLog,
+  createPhoneVerification,
   createUniquePhoneAccount,
+  deleteContactById,
   deletePhoneAccount,
+  findPhoneAccountByDialTarget,
   findPhoneAccountByNumber,
+  getAdminAbuseReports,
   getAdminOverviewStats,
   getAdminPhoneUsers,
   getAdminRecentCalls,
   getBlockedNumbersForOwner,
   getCallHistoryForNumber,
+  getContactsForOwner,
+  getFriendsAndRequests,
+  getReferralInfoForAccount,
   isNumberBlocked,
+  matchMobileNumbers,
+  normalizeDialTargetServer,
+  normalizeMobileNumber,
   removeBlockedNumber,
+  removeFriend,
+  resetAllPhoneDataToZero,
+  respondToFriendRequest,
+  searchVerifiedUserByPhone,
+  sendFriendRequest,
+  setMobileNumberForAccount,
   setPhoneAccountOnline,
   setPhoneAccountSuspended,
+  updateAccountPreferences,
+  updateAccountProfile,
   updateCallLog,
+  updateContactById,
   updateDeviceBinding,
+  updateFcmToken,
   updateRecoveryHash,
+  upsertContactForOwner,
+  verifyPhoneCode,
 } from './src/db/repository.ts';
-import {
+import type {
   AdminAuthRequest,
   DeviceAuthRequest,
+} from './src/middleware/auth.ts';
+import {
   requireAdminAuth,
   requireDeviceAuth,
   verifyCsrfHeader,
@@ -90,6 +118,28 @@ setInterval(() => {
   }
 }, 30_000);
 
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure || process.env.NODE_ENV === 'production') {
+    return true;
+  }
+  const forwardedProto = (req.headers['x-forwarded-proto'] || '')
+    .toString()
+    .toLowerCase();
+  if (forwardedProto.split(',').some((p) => p.trim() === 'https')) {
+    return true;
+  }
+  const cfVisitor = req.headers['cf-visitor'];
+  if (typeof cfVisitor === 'string') {
+    try {
+      const parsed = JSON.parse(cfVisitor) as { scheme?: string };
+      if (parsed.scheme === 'https') return true;
+    } catch {
+      // Ignore malformed cf-visitor header
+    }
+  }
+  return false;
+}
+
 function setDeviceCookie(
   req: Request,
   res: Response,
@@ -97,10 +147,7 @@ function setDeviceCookie(
   deviceToken: string
 ) {
   const value = signDeviceCookie(worldNumber, deviceToken);
-  const isHttps =
-    req.secure ||
-    req.headers['x-forwarded-proto'] === 'https' ||
-    process.env.NODE_ENV === 'production';
+  const isHttps = isHttpsRequest(req);
 
   const parts = [
     `wc_device=${encodeURIComponent(value)}`,
@@ -184,6 +231,23 @@ async function finalizeActiveCall(
   session.callStartedAt = null;
   session.callAnsweredAt = null;
 
+  if (callId !== null) {
+    const now = new Date();
+    const durationSeconds = answeredAt
+      ? Math.max(1, Math.round((Date.now() - answeredAt) / 1000))
+      : 0;
+    const finalStatus = answeredAt ? 'completed' : 'missed';
+    try {
+      await updateCallLog(callId, {
+        status: finalStatus,
+        endedAt: now,
+        durationSeconds,
+      });
+    } catch (error) {
+      console.error('Failed to finalize call log:', error);
+    }
+  }
+
   if (peerNumber) {
     const peer = onlineClients.get(peerNumber);
     if (peer && peer.inCallWith === session.worldNumber) {
@@ -199,34 +263,13 @@ async function finalizeActiveCall(
     }
   }
 
-  if (callId !== null) {
-    const now = new Date();
-    const durationSeconds = answeredAt
-      ? Math.max(1, Math.round((Date.now() - answeredAt) / 1000))
-      : 0;
-    const finalStatus = answeredAt
-      ? 'completed'
-      : reason === 'cancelled' || reason === 'hangup' || reason === 'disconnected'
-        ? 'missed'
-        : 'missed';
-    try {
-      await updateCallLog(callId, {
-        status: finalStatus,
-        endedAt: now,
-        durationSeconds,
-      });
-    } catch (error) {
-      console.error('Failed to finalize call log:', error);
-    }
-  }
-
   broadcastAdminSnapshot();
 }
 
 async function startServer() {
   const app = express();
-  app.set('trust proxy', 1);
-  app.use(express.json({ limit: '64kb' }));
+  app.set('trust proxy', true);
+  app.use(express.json({ limit: '128kb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'world-call' });
@@ -284,6 +327,11 @@ async function startServer() {
   // Auto-provision or restore WORLD CALL number without registration
   app.post('/api/device/init', verifyCsrfHeader, async (req: Request, res: Response) => {
     try {
+      const parrainTarget =
+        typeof req.body?.parrain === 'string' ? req.body.parrain.trim() : '';
+      const parrainName =
+        typeof req.body?.parrainName === 'string' ? req.body.parrainName.trim() : '';
+
       const cookies = parseCookies(req.headers.cookie);
       const parsed = parseDeviceCookie(cookies['wc_device']);
 
@@ -299,12 +347,36 @@ async function startServer() {
                 isSuspended: true,
               });
             }
+
+            let appliedReferral: Awaited<ReturnType<typeof applyReferralForAccount>> | null =
+              null;
+            if (parrainTarget) {
+              appliedReferral = await applyReferralForAccount(
+                existing.worldNumber,
+                parrainTarget,
+                parrainName
+              );
+            }
+            const referralInfo = await getReferralInfoForAccount(existing.worldNumber);
+
             const wsTicket = issueWsTicket({
               kind: 'user',
               worldNumber: existing.worldNumber,
             });
             return res.json({
               worldNumber: existing.worldNumber,
+              mobileNumber: existing.mobileNumber ?? null,
+              displayName: existing.displayName ?? null,
+              mobileVerified: existing.mobileVerified,
+              shareStatus: existing.shareStatus,
+              audioPrefs: {
+                ringtoneEnabled: existing.ringtoneEnabled,
+                ringtoneStyle: existing.ringtoneStyle || 'classic',
+                speakerDefault: existing.speakerDefault,
+                lowDataMode: existing.lowDataMode,
+              },
+              referral: referralInfo,
+              appliedReferral: appliedReferral?.ok ? appliedReferral : null,
               isNew: false,
               isSuspended: false,
               wsTicket,
@@ -323,6 +395,17 @@ async function startServer() {
         recoveryCodeHash
       );
 
+      let appliedReferral: Awaited<ReturnType<typeof applyReferralForAccount>> | null =
+        null;
+      if (parrainTarget) {
+        appliedReferral = await applyReferralForAccount(
+          created.worldNumber,
+          parrainTarget,
+          parrainName
+        );
+      }
+      const referralInfo = await getReferralInfoForAccount(created.worldNumber);
+
       setDeviceCookie(req, res, created.worldNumber, deviceToken);
       const wsTicket = issueWsTicket({
         kind: 'user',
@@ -333,6 +416,18 @@ async function startServer() {
 
       return res.json({
         worldNumber: created.worldNumber,
+        mobileNumber: created.mobileNumber ?? null,
+        displayName: created.displayName ?? null,
+        mobileVerified: created.mobileVerified,
+        shareStatus: created.shareStatus,
+        audioPrefs: {
+          ringtoneEnabled: created.ringtoneEnabled,
+          ringtoneStyle: created.ringtoneStyle || 'classic',
+          speakerDefault: created.speakerDefault,
+          lowDataMode: created.lowDataMode,
+        },
+        referral: referralInfo,
+        appliedReferral: appliedReferral?.ok ? appliedReferral : null,
         recoveryCode,
         isNew: true,
         isSuspended: false,
@@ -345,6 +440,393 @@ async function startServer() {
       });
     }
   });
+
+  app.post(
+    '/api/device/sync-mobile',
+    verifyCsrfHeader,
+    requireDeviceAuth,
+    async (req: DeviceAuthRequest, res: Response) => {
+      try {
+        const raw =
+          typeof req.body?.mobileNumber === 'string'
+            ? req.body.mobileNumber.trim()
+            : '';
+
+        if (!raw) {
+          await setMobileNumberForAccount(req.worldNumber!, null);
+          return res.json({
+            worldNumber: req.worldNumber!,
+            mobileNumber: null,
+          });
+        }
+
+        const normalized = normalizeMobileNumber(raw);
+        if (!normalized) {
+          return res.status(400).json({
+            error: 'Numéro de téléphone portable invalide (ex. +33612345678).',
+          });
+        }
+
+        const result = await setMobileNumberForAccount(
+          req.worldNumber!,
+          normalized
+        );
+        if (result.conflict) {
+          return res.status(409).json({
+            error:
+              'Ce numéro portable est déjà synchronisé sur un autre appareil. Utilisez la récupération dans Paramètres.',
+          });
+        }
+
+        broadcastAdminSnapshot();
+        return res.json({
+          worldNumber: req.worldNumber!,
+          mobileNumber: normalized,
+        });
+      } catch (error) {
+        console.error('Error in /api/device/sync-mobile:', error);
+        return res.status(500).json({
+          error: 'Impossible de synchroniser ce numéro portable.',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/device/request-verification',
+    verifyCsrfHeader,
+    requireDeviceAuth,
+    async (req: DeviceAuthRequest, res: Response) => {
+      try {
+        const raw =
+          typeof req.body?.mobileNumber === 'string'
+            ? req.body.mobileNumber.trim()
+            : '';
+        const normalized = normalizeMobileNumber(raw);
+        if (!normalized) {
+          return res.status(400).json({
+            error: 'Numéro de téléphone portable invalide (ex. +33612345678).',
+          });
+        }
+
+        const code = String(crypto.randomInt(100000, 1000000));
+        const created = await createPhoneVerification(
+          req.worldNumber!,
+          normalized,
+          code
+        );
+        if (created.conflict) {
+          return res.status(403).json({
+            error:
+              'Ce numéro portable est actuellement suspendu sur NETCALL.',
+          });
+        }
+
+        const smsWebhook = (process.env.SMS_WEBHOOK_URL || '').trim();
+        let sentViaSms = false;
+        if (smsWebhook) {
+          try {
+            const parsedUrl = new URL(smsWebhook);
+            const host = parsedUrl.hostname.toLowerCase();
+            const isPrivateHost =
+              host === 'localhost' ||
+              host === '127.0.0.1' ||
+              host === '169.254.169.254' ||
+              host.startsWith('10.') ||
+              host.startsWith('192.168.') ||
+              /^172\.(1[6-9]|2\d|3[0-1])\./.test(host);
+            if (parsedUrl.protocol === 'https:' && !isPrivateHost) {
+              const smsRes = await fetch(parsedUrl.toString(), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  to: normalized,
+                  code,
+                  message: `Code de vérification NETCALL : ${code}`,
+                }),
+              });
+              sentViaSms = smsRes.ok;
+            }
+          } catch {
+            sentViaSms = false;
+          }
+        }
+
+        return res.json({
+          sent: true,
+          mobileNumber: normalized,
+          isExistingNumber: created.isExistingNumber,
+          verificationMode: sentViaSms ? 'sms' : 'preview',
+          previewCode: sentViaSms ? undefined : code,
+          expiresAt: created.expiresAt.toISOString(),
+        });
+      } catch (error) {
+        console.error('Error in /api/device/request-verification:', error);
+        return res
+          .status(500)
+          .json({ error: 'Impossible de générer le code de vérification.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/device/verify-mobile',
+    verifyCsrfHeader,
+    requireDeviceAuth,
+    async (req: DeviceAuthRequest, res: Response) => {
+      try {
+        const raw =
+          typeof req.body?.mobileNumber === 'string'
+            ? req.body.mobileNumber.trim()
+            : '';
+        const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+        const normalized = normalizeMobileNumber(raw);
+        if (!normalized || !/^\d{6}$/.test(code)) {
+          return res.status(400).json({
+            error: 'Saisissez un numéro valide et un code à 6 chiffres.',
+          });
+        }
+
+        const newDeviceToken = generateDeviceToken();
+        const newDeviceTokenHash = sha256Hex(newDeviceToken);
+        const result = await verifyPhoneCode(
+          req.worldNumber!,
+          normalized,
+          code,
+          newDeviceTokenHash
+        );
+        if (!result.ok) {
+          if (result.reason === 'expired') {
+            return res.status(400).json({ error: 'Code expiré. Demandez un nouveau code.' });
+          }
+          if (result.reason === 'too_many_attempts') {
+            return res.status(429).json({
+              error: 'Trop de tentatives. Demandez un nouveau code de vérification.',
+            });
+          }
+          if (result.reason === 'suspended') {
+            return res.status(403).json({
+              error: 'Ce numéro est actuellement suspendu.',
+            });
+          }
+          return res.status(400).json({ error: 'Code de vérification incorrect.' });
+        }
+
+        const activeAccount = result.account;
+        const activeWorldNumber = activeAccount?.worldNumber || req.worldNumber!;
+        let wsTicket: string | undefined;
+
+        if (result.reclaimedFrom && activeAccount) {
+          // Disconnect old live sockets if any for both reclaimed and previous sessions
+          const oldReclaimedSess = onlineClients.get(activeWorldNumber);
+          if (oldReclaimedSess) {
+            await finalizeActiveCall(oldReclaimedSess, 'disconnected');
+            sendJson(oldReclaimedSess.ws, {
+              type: 'session:replaced',
+              message: 'Votre numéro a été lié sur un autre appareil.',
+            });
+            oldReclaimedSess.ws.close(4009, 'Re-linked on another device');
+            onlineClients.delete(activeWorldNumber);
+          }
+
+          const oldTempSess = onlineClients.get(result.reclaimedFrom);
+          if (oldTempSess) {
+            await finalizeActiveCall(oldTempSess, 'disconnected');
+            oldTempSess.ws.close(4009, 'Migrated to reclaimed line');
+            onlineClients.delete(result.reclaimedFrom);
+          }
+
+          setDeviceCookie(req, res, activeWorldNumber, newDeviceToken);
+          wsTicket = issueWsTicket({
+            kind: 'user',
+            worldNumber: activeWorldNumber,
+          });
+        }
+
+        const referralInfo = await getReferralInfoForAccount(activeWorldNumber);
+
+        broadcastAdminSnapshot();
+        return res.json({
+          worldNumber: activeWorldNumber,
+          mobileNumber: activeAccount?.mobileNumber || normalized,
+          mobileVerified: true,
+          reclaimed: Boolean(result.reclaimedFrom),
+          displayName: activeAccount?.displayName ?? null,
+          shareStatus: activeAccount ? activeAccount.shareStatus : true,
+          audioPrefs: activeAccount
+            ? {
+                ringtoneEnabled: activeAccount.ringtoneEnabled,
+                ringtoneStyle: activeAccount.ringtoneStyle || 'classic',
+                speakerDefault: activeAccount.speakerDefault,
+                lowDataMode: activeAccount.lowDataMode,
+              }
+            : undefined,
+          referral: referralInfo,
+          wsTicket,
+        });
+      } catch (error) {
+        console.error('Error in /api/device/verify-mobile:', error);
+        return res
+          .status(500)
+          .json({ error: 'Impossible de vérifier ce numéro.' });
+      }
+    }
+  );
+
+  app.patch(
+    '/api/device/profile',
+    verifyCsrfHeader,
+    requireDeviceAuth,
+    async (req: DeviceAuthRequest, res: Response) => {
+      try {
+        const displayName =
+          typeof req.body?.displayName === 'string'
+            ? req.body.displayName
+            : req.body?.displayName === null
+              ? null
+              : undefined;
+        const shareStatus =
+          typeof req.body?.shareStatus === 'boolean'
+            ? req.body.shareStatus
+            : undefined;
+        const updated = await updateAccountProfile(req.worldNumber!, {
+          displayName,
+          shareStatus,
+        });
+        if (!updated) {
+          return res.status(404).json({ error: 'Compte introuvable.' });
+        }
+        return res.json({
+          displayName: updated.displayName ?? null,
+          shareStatus: updated.shareStatus,
+        });
+      } catch (error) {
+        console.error('Error in PATCH /api/device/profile:', error);
+        return res
+          .status(500)
+          .json({ error: 'Impossible de mettre à jour votre profil.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/device/fcm-token',
+    verifyCsrfHeader,
+    requireDeviceAuth,
+    async (req: DeviceAuthRequest, res: Response) => {
+      try {
+        const token = typeof req.body?.token === 'string' ? req.body.token : null;
+        await updateFcmToken(req.worldNumber!, token);
+        return res.json({ ok: true });
+      } catch (error) {
+        console.error('Error in /api/device/fcm-token:', error);
+        return res.status(500).json({ error: 'Erreur lors de la sauvegarde push.' });
+      }
+    }
+  );
+
+  app.patch(
+    '/api/device/preferences',
+    verifyCsrfHeader,
+    requireDeviceAuth,
+    async (req: DeviceAuthRequest, res: Response) => {
+      try {
+        const ringtoneEnabled = req.body?.ringtoneEnabled !== false;
+        const ringtoneStyle =
+          typeof req.body?.ringtoneStyle === 'string'
+            ? req.body.ringtoneStyle
+            : 'classic';
+        const speakerDefault = Boolean(req.body?.speakerDefault);
+        const lowDataMode = req.body?.lowDataMode !== false;
+        const updated = await updateAccountPreferences(req.worldNumber!, {
+          ringtoneEnabled,
+          ringtoneStyle,
+          speakerDefault,
+          lowDataMode,
+        });
+        if (!updated) {
+          return res.status(404).json({ error: 'Compte introuvable.' });
+        }
+        return res.json({
+          audioPrefs: {
+            ringtoneEnabled: updated.ringtoneEnabled,
+            ringtoneStyle: updated.ringtoneStyle || 'classic',
+            speakerDefault: updated.speakerDefault,
+            lowDataMode: updated.lowDataMode,
+          },
+        });
+      } catch (error) {
+        console.error('Error in PATCH /api/device/preferences:', error);
+        return res
+          .status(500)
+          .json({ error: 'Impossible de sauvegarder vos préférences.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/device/referral',
+    requireDeviceAuth,
+    async (req: DeviceAuthRequest, res: Response) => {
+      try {
+        const info = await getReferralInfoForAccount(req.worldNumber!);
+        return res.json(info);
+      } catch (error) {
+        console.error('Error in GET /api/device/referral:', error);
+        return res.status(500).json({ error: 'Impossible de charger le parrainage.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/device/referral',
+    verifyCsrfHeader,
+    requireDeviceAuth,
+    async (req: DeviceAuthRequest, res: Response) => {
+      try {
+        const parrainNumber =
+          typeof req.body?.parrainNumber === 'string'
+            ? req.body.parrainNumber.trim()
+            : '';
+        const parrainName =
+          typeof req.body?.parrainName === 'string'
+            ? req.body.parrainName.trim()
+            : '';
+        if (!parrainNumber) {
+          return res.status(400).json({ error: 'Numéro du parrain manquant.' });
+        }
+
+        const result = await applyReferralForAccount(
+          req.worldNumber!,
+          parrainNumber,
+          parrainName
+        );
+        if (!result.ok) {
+          if (result.reason === 'self') {
+            return res
+              .status(400)
+              .json({ error: 'Vous ne pouvez pas être votre propre parrain.' });
+          }
+          return res.status(404).json({
+            error: 'Aucun compte NETCALL actif trouvé pour ce numéro de parrain.',
+          });
+        }
+
+        const referralInfo = await getReferralInfoForAccount(req.worldNumber!);
+        broadcastAdminSnapshot();
+        return res.json({
+          ok: true,
+          parrainSet: result.parrainSet,
+          parrain: result.parrain,
+          contact: result.contact,
+          referral: referralInfo,
+        });
+      } catch (error) {
+        console.error('Error in POST /api/device/referral:', error);
+        return res.status(500).json({ error: 'Impossible d’enregistrer ce parrain.' });
+      }
+    }
+  );
 
   app.post(
     '/api/device/ws-ticket',
@@ -382,21 +864,21 @@ async function startServer() {
     try {
       const rawNumber =
         typeof req.body?.worldNumber === 'string'
-          ? req.body.worldNumber.trim().toUpperCase()
+          ? req.body.worldNumber.trim()
           : '';
       const rawCode =
         typeof req.body?.recoveryCode === 'string' ? req.body.recoveryCode : '';
 
-      if (!WORLD_NUMBER_REGEX.test(rawNumber) || rawCode.trim().length < 8) {
+      if (!rawNumber || rawCode.trim().length < 8) {
         return res.status(400).json({
-          error: 'Numéro WORLD CALL ou code de récupération invalide.',
+          error: 'Numéro ou code de récupération invalide.',
         });
       }
 
-      const account = await findPhoneAccountByNumber(rawNumber);
+      const account = await findPhoneAccountByDialTarget(rawNumber);
       if (!account) {
         return res.status(404).json({
-          error: 'Numéro WORLD CALL introuvable.',
+          error: 'Numéro introuvable.',
         });
       }
 
@@ -434,8 +916,21 @@ async function startServer() {
         worldNumber: account.worldNumber,
       });
 
+      const referralInfo = await getReferralInfoForAccount(account.worldNumber);
+
       return res.json({
         worldNumber: account.worldNumber,
+        mobileNumber: account.mobileNumber ?? null,
+        displayName: account.displayName ?? null,
+        mobileVerified: account.mobileVerified,
+        shareStatus: account.shareStatus,
+        audioPrefs: {
+          ringtoneEnabled: account.ringtoneEnabled,
+          ringtoneStyle: account.ringtoneStyle || 'classic',
+          speakerDefault: account.speakerDefault,
+          lowDataMode: account.lowDataMode,
+        },
+        referral: referralInfo,
         wsTicket,
       });
     } catch (error) {
@@ -446,17 +941,40 @@ async function startServer() {
     }
   });
 
+  app.post(
+    '/api/directory/match-phones',
+    verifyCsrfHeader,
+    requireDeviceAuth,
+    async (req: DeviceAuthRequest, res: Response) => {
+      try {
+        const phones = Array.isArray(req.body?.phones)
+          ? req.body.phones.filter((p: unknown): p is string => typeof p === 'string')
+          : [];
+        if (phones.length === 0) {
+          return res.json({ matches: [] });
+        }
+        const matched = await matchMobileNumbers(phones);
+        return res.json({
+          matches: matched.map((m) => ({
+            worldNumber: m.worldNumber,
+            mobileNumber: m.mobileNumber,
+            isOnline: false,
+          })),
+        });
+      } catch (error) {
+        console.error('Error in /api/directory/match-phones:', error);
+        return res.status(500).json({ error: 'Erreur lors de la synchronisation des contacts.' });
+      }
+    }
+  );
+
   app.get(
     '/api/directory/check/:targetNumber',
     requireDeviceAuth,
     async (req: DeviceAuthRequest, res: Response) => {
       try {
-        const target = String(req.params.targetNumber || '').trim().toUpperCase();
-        if (!WORLD_NUMBER_REGEX.test(target)) {
-          return res.status(400).json({ error: 'Format de numéro invalide.' });
-        }
-
-        const account = await findPhoneAccountByNumber(target);
+        const target = String(req.params.targetNumber || '').trim();
+        const account = await findPhoneAccountByDialTarget(target);
         if (!account) {
           return res.json({
             exists: false,
@@ -466,16 +984,383 @@ async function startServer() {
           });
         }
 
-        const live = onlineClients.get(target);
+        const onlineSet = new Set(onlineClients.keys());
+        const { friends } = await getFriendsAndRequests(req.worldNumber!, onlineSet);
+        const friendMatch = friends.find((f) => f.worldNumber === account.worldNumber);
+        const canSeePresence = Boolean(
+          (friendMatch && account.shareStatus) || account.worldNumber === req.worldNumber
+        );
+        const live = onlineClients.get(account.worldNumber);
+
         return res.json({
           exists: true,
-          isOnline: Boolean(live),
-          isBusy: Boolean(live?.inCallWith),
+          worldNumber: account.worldNumber,
+          isVerified: account.mobileVerified,
+          isFriend: Boolean(friendMatch),
+          isOnline: canSeePresence ? Boolean(live) : false,
+          isBusy: canSeePresence ? Boolean(live?.inCallWith) : false,
           isSuspended: account.isSuspended,
         });
       } catch (error) {
         console.error('Error in /api/directory/check:', error);
         return res.status(500).json({ error: 'Erreur de vérification du numéro.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/friends',
+    requireDeviceAuth,
+    async (req: DeviceAuthRequest, res: Response) => {
+      try {
+        const onlineSet = new Set(onlineClients.keys());
+        const data = await getFriendsAndRequests(req.worldNumber!, onlineSet);
+        return res.json(data);
+      } catch (error) {
+        console.error('Error in GET /api/friends:', error);
+        return res.status(500).json({ error: 'Impossible de charger vos amis.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/friends/search',
+    verifyCsrfHeader,
+    requireDeviceAuth,
+    async (req: DeviceAuthRequest, res: Response) => {
+      try {
+        const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+        if (!query) {
+          return res.status(400).json({ error: 'Saisissez un numéro vérifié.' });
+        }
+        const match = await searchVerifiedUserByPhone(req.worldNumber!, query);
+        if (!match) {
+          return res.json({ found: false });
+        }
+        return res.json({ found: true, user: match });
+      } catch (error) {
+        console.error('Error in POST /api/friends/search:', error);
+        return res.status(500).json({ error: 'Erreur lors de la recherche.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/friends/request',
+    verifyCsrfHeader,
+    requireDeviceAuth,
+    async (req: DeviceAuthRequest, res: Response) => {
+      try {
+        const targetNumber =
+          typeof req.body?.targetNumber === 'string'
+            ? req.body.targetNumber.trim()
+            : '';
+        if (!targetNumber) {
+          return res.status(400).json({ error: 'Numéro destinataire invalide.' });
+        }
+
+        const result = await sendFriendRequest(req.worldNumber!, targetNumber);
+        if (!result.ok) {
+          if (result.reason === 'self') {
+            return res.status(400).json({ error: 'Vous ne pouvez pas vous ajouter vous-même.' });
+          }
+          if (result.reason === 'already_friends') {
+            return res.status(409).json({ error: 'Cet utilisateur est déjà dans vos amis.' });
+          }
+          if (result.reason === 'already_pending') {
+            return res.status(409).json({ error: 'Une demande d’ajout est déjà en attente.' });
+          }
+          return res.status(404).json({
+            error: 'Aucun utilisateur NETCALL vérifié trouvé pour ce numéro.',
+          });
+        }
+
+        const recipientLive = onlineClients.get(result.targetWorldNumber);
+        if (recipientLive) {
+          sendJson(recipientLive.ws, {
+            type: result.autoAccepted ? 'friend:accepted' : 'friend:request',
+            from: req.worldNumber!,
+          });
+        }
+
+        return res.json({
+          ok: true,
+          autoAccepted: result.autoAccepted,
+          requestId: result.request.id,
+        });
+      } catch (error) {
+        console.error('Error in POST /api/friends/request:', error);
+        return res
+          .status(500)
+          .json({ error: 'Impossible d’envoyer la demande d’ajout.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/friends/:id/respond',
+    verifyCsrfHeader,
+    requireDeviceAuth,
+    async (req: DeviceAuthRequest, res: Response) => {
+      try {
+        const requestId = Number(req.params.id);
+        const action = req.body?.action === 'accept' ? 'accept' : req.body?.action === 'reject' ? 'reject' : null;
+        if (!Number.isInteger(requestId) || requestId <= 0 || !action) {
+          return res.status(400).json({ error: 'Requête invalide.' });
+        }
+        const updated = await respondToFriendRequest(req.worldNumber!, requestId, action);
+        if (!updated) {
+          return res.status(404).json({ error: 'Demande introuvable.' });
+        }
+
+        if (action === 'accept') {
+          const requesterLive = onlineClients.get(updated.requesterNumber);
+          if (requesterLive) {
+            sendJson(requesterLive.ws, {
+              type: 'friend:accepted',
+              from: req.worldNumber!,
+            });
+          }
+        }
+
+        return res.json({ ok: true, status: updated.status });
+      } catch (error) {
+        console.error('Error in POST /api/friends/:id/respond:', error);
+        return res.status(500).json({ error: 'Impossible de traiter la demande.' });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/friends/:worldNumber',
+    verifyCsrfHeader,
+    requireDeviceAuth,
+    async (req: DeviceAuthRequest, res: Response) => {
+      try {
+        const peer = String(req.params.worldNumber || '').trim().toUpperCase();
+        if (!peer) {
+          return res.status(400).json({ error: 'Identifiant invalide.' });
+        }
+        await removeFriend(req.worldNumber!, peer);
+        return res.json({ ok: true });
+      } catch (error) {
+        console.error('Error in DELETE /api/friends/:worldNumber:', error);
+        return res.status(500).json({ error: 'Impossible de supprimer cet ami.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/reports',
+    verifyCsrfHeader,
+    requireDeviceAuth,
+    async (req: DeviceAuthRequest, res: Response) => {
+      try {
+        const rawTarget =
+          typeof req.body?.targetNumber === 'string' ? req.body.targetNumber.trim() : '';
+        const reason =
+          typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+        const details =
+          typeof req.body?.details === 'string' ? req.body.details.trim() : undefined;
+        const alsoBlock = Boolean(req.body?.alsoBlock);
+
+        if (!rawTarget || !reason) {
+          return res.status(400).json({ error: 'Numéro ou motif de signalement manquant.' });
+        }
+
+        const targetAcc = await findPhoneAccountByDialTarget(rawTarget);
+        const canonical = targetAcc ? targetAcc.worldNumber : rawTarget;
+
+        await createAbuseReport({
+          reporterNumber: req.worldNumber!,
+          reportedNumber: canonical,
+          reason,
+          details,
+        });
+
+        if (alsoBlock && canonical !== req.worldNumber) {
+          await addBlockedNumber(req.worldNumber!, canonical, `Signalement : ${reason}`);
+        }
+
+        return res.json({ ok: true });
+      } catch (error) {
+        console.error('Error in POST /api/reports:', error);
+        return res.status(500).json({ error: 'Impossible d’enregistrer le signalement.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/contacts',
+    requireDeviceAuth,
+    async (req: DeviceAuthRequest, res: Response) => {
+      try {
+        const onlineSet = new Set(onlineClients.keys());
+        const list = await getContactsForOwner(req.worldNumber!, onlineSet);
+        return res.json({ contacts: list });
+      } catch (error) {
+        console.error('Error in GET /api/contacts:', error);
+        return res
+          .status(500)
+          .json({ error: 'Impossible de charger vos contacts.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/contacts',
+    verifyCsrfHeader,
+    requireDeviceAuth,
+    async (req: DeviceAuthRequest, res: Response) => {
+      try {
+        const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+        const rawNumber =
+          typeof req.body?.number === 'string' ? req.body.number.trim() : '';
+        const isFavorite = Boolean(req.body?.isFavorite);
+        const cleanNumber = normalizeDialTargetServer(rawNumber);
+
+        if (!name || !cleanNumber) {
+          return res
+            .status(400)
+            .json({ error: 'Nom ou numéro de contact invalide.' });
+        }
+
+        const saved = await upsertContactForOwner(req.worldNumber!, {
+          name,
+          number: cleanNumber,
+          isFavorite,
+        });
+        if (!saved) {
+          return res.status(400).json({ error: 'Impossible d’enregistrer ce contact.' });
+        }
+        return res.json({
+          contact: {
+            ...saved,
+            isOnline: saved.matchedWorldNumber
+              ? onlineClients.has(saved.matchedWorldNumber)
+              : false,
+          },
+        });
+      } catch (error) {
+        console.error('Error in POST /api/contacts:', error);
+        return res
+          .status(500)
+          .json({ error: 'Erreur lors de la sauvegarde du contact.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/contacts/bulk',
+    verifyCsrfHeader,
+    requireDeviceAuth,
+    async (req: DeviceAuthRequest, res: Response) => {
+      try {
+        const rawItems = Array.isArray(req.body?.contacts) ? req.body.contacts : [];
+        const sanitized: Array<{
+          name: string;
+          number: string;
+          isFavorite?: boolean;
+        }> = [];
+        for (const item of rawItems) {
+          if (typeof item !== 'object' || item === null) continue;
+          const r = item as { name?: unknown; number?: unknown; isFavorite?: unknown };
+          if (typeof r.number !== 'string') continue;
+          sanitized.push({
+            name: typeof r.name === 'string' ? r.name : '',
+            number: r.number,
+            isFavorite: Boolean(r.isFavorite),
+          });
+        }
+
+        const { importedCount } = await bulkImportContactsForOwner(
+          req.worldNumber!,
+          sanitized
+        );
+        const onlineSet = new Set(onlineClients.keys());
+        const refreshed = await getContactsForOwner(req.worldNumber!, onlineSet);
+        return res.json({ importedCount, contacts: refreshed });
+      } catch (error) {
+        console.error('Error in POST /api/contacts/bulk:', error);
+        return res
+          .status(500)
+          .json({ error: 'Impossible d’importer les contacts.' });
+      }
+    }
+  );
+
+  app.patch(
+    '/api/contacts/:id',
+    verifyCsrfHeader,
+    requireDeviceAuth,
+    async (req: DeviceAuthRequest, res: Response) => {
+      try {
+        const contactId = Number(req.params.id);
+        if (!Number.isInteger(contactId) || contactId <= 0) {
+          return res.status(400).json({ error: 'Identifiant contact invalide.' });
+        }
+
+        const updates: { name?: string; number?: string; isFavorite?: boolean } = {};
+        if (typeof req.body?.name === 'string') updates.name = req.body.name;
+        if (typeof req.body?.number === 'string') {
+          const clean = normalizeDialTargetServer(req.body.number);
+          if (!clean) {
+            return res.status(400).json({ error: 'Numéro invalide.' });
+          }
+          updates.number = clean;
+        }
+        if (typeof req.body?.isFavorite === 'boolean') {
+          updates.isFavorite = req.body.isFavorite;
+        }
+
+        const updated = await updateContactById(
+          req.worldNumber!,
+          contactId,
+          updates
+        );
+        if (!updated) {
+          return res.status(404).json({ error: 'Contact introuvable.' });
+        }
+
+        return res.json({
+          contact: {
+            ...updated,
+            isOnline: updated.matchedWorldNumber
+              ? onlineClients.has(updated.matchedWorldNumber)
+              : false,
+          },
+        });
+      } catch (error: unknown) {
+        if (error instanceof Error && error.message === 'DUPLICATE_CONTACT') {
+          return res
+            .status(409)
+            .json({ error: 'Un contact avec ce numéro existe déjà.' });
+        }
+        console.error('Error in PATCH /api/contacts/:id:', error);
+        return res
+          .status(500)
+          .json({ error: 'Impossible de modifier ce contact.' });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/contacts/:id',
+    verifyCsrfHeader,
+    requireDeviceAuth,
+    async (req: DeviceAuthRequest, res: Response) => {
+      try {
+        const contactId = Number(req.params.id);
+        if (!Number.isInteger(contactId) || contactId <= 0) {
+          return res.status(400).json({ error: 'Identifiant contact invalide.' });
+        }
+        await deleteContactById(req.worldNumber!, contactId);
+        return res.json({ ok: true });
+      } catch (error) {
+        console.error('Error in DELETE /api/contacts/:id:', error);
+        return res
+          .status(500)
+          .json({ error: 'Impossible de supprimer ce contact.' });
       }
     }
   );
@@ -514,25 +1399,33 @@ async function startServer() {
     requireDeviceAuth,
     async (req: DeviceAuthRequest, res: Response) => {
       try {
-        const targetNumber =
+        const rawTarget =
           typeof req.body?.targetNumber === 'string'
-            ? req.body.targetNumber.trim().toUpperCase()
+            ? req.body.targetNumber.trim()
             : '';
         const reason =
           typeof req.body?.reason === 'string'
             ? req.body.reason.trim().slice(0, 120)
             : undefined;
 
-        if (!WORLD_NUMBER_REGEX.test(targetNumber)) {
-          return res.status(400).json({ error: 'Numéro WORLD CALL invalide.' });
+        const targetAccount = await findPhoneAccountByDialTarget(rawTarget);
+        const normalizedMobile = normalizeMobileNumber(rawTarget);
+        const canonicalTarget = targetAccount
+          ? targetAccount.worldNumber
+          : WORLD_NUMBER_REGEX.test(rawTarget.toUpperCase())
+            ? rawTarget.toUpperCase()
+            : normalizedMobile || '';
+
+        if (!canonicalTarget) {
+          return res.status(400).json({ error: 'Numéro invalide.' });
         }
-        if (targetNumber === req.worldNumber) {
+        if (canonicalTarget === req.worldNumber) {
           return res
             .status(400)
             .json({ error: 'Vous ne pouvez pas bloquer votre propre numéro.' });
         }
 
-        const item = await addBlockedNumber(req.worldNumber!, targetNumber, reason);
+        const item = await addBlockedNumber(req.worldNumber!, canonicalTarget, reason);
         res.json({ blockedItem: item });
       } catch (error) {
         console.error('Error in POST /api/blocked:', error);
@@ -547,8 +1440,12 @@ async function startServer() {
     requireDeviceAuth,
     async (req: DeviceAuthRequest, res: Response) => {
       try {
-        const target = String(req.params.targetNumber || '').trim().toUpperCase();
-        if (!WORLD_NUMBER_REGEX.test(target)) {
+        const rawTarget = String(req.params.targetNumber || '').trim();
+        const normalizedMobile = normalizeMobileNumber(rawTarget);
+        const target = WORLD_NUMBER_REGEX.test(rawTarget.toUpperCase())
+          ? rawTarget.toUpperCase()
+          : normalizedMobile || '';
+        if (!target) {
           return res.status(400).json({ error: 'Numéro invalide.' });
         }
         await removeBlockedNumber(req.worldNumber!, target);
@@ -612,6 +1509,20 @@ async function startServer() {
       } catch (error) {
         console.error('Error in /api/admin/calls:', error);
         res.status(500).json({ error: 'Impossible de charger les appels.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/admin/reports',
+    requireAdminAuth,
+    async (_req: AdminAuthRequest, res: Response) => {
+      try {
+        const reports = await getAdminAbuseReports();
+        res.json({ reports });
+      } catch (error) {
+        console.error('Error in /api/admin/reports:', error);
+        res.status(500).json({ error: 'Impossible de charger les signalements.' });
       }
     }
   );
@@ -718,12 +1629,78 @@ async function startServer() {
     }
   );
 
+  app.post(
+    '/api/admin/reset-all',
+    requireAdminAuth,
+    async (_req: AdminAuthRequest, res: Response) => {
+      try {
+        for (const [worldNum, sess] of onlineClients.entries()) {
+          sendJson(sess.ws, {
+            type: 'session:revoked',
+            message: 'Le réseau NETCALL a été réinitialisé à zéro par un administrateur.',
+          });
+          sess.ws.close(4003, 'Platform reset');
+          onlineClients.delete(worldNum);
+        }
+        for (const [token, ticket] of wsTickets.entries()) {
+          if (ticket.kind === 'user') wsTickets.delete(token);
+        }
+        await resetAllPhoneDataToZero();
+        broadcastAdminSnapshot();
+        res.json({ ok: true });
+      } catch (error) {
+        console.error('Error resetting all data:', error);
+        res.status(500).json({ error: 'Impossible de réinitialiser la base.' });
+      }
+    }
+  );
+
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  // Keep HTTP connections alive cleanly behind Cloudflare / reverse proxies
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+
+  const wss = new WebSocketServer({ noServer: true });
+  server.on('upgrade', (request, socket, head) => {
+    const pathname = new URL(request.url || '/', 'http://localhost').pathname;
+    if (pathname === '/ws') {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request);
+      });
+    }
+  });
+  const wsAliveMap = new WeakMap<WebSocket, boolean>();
+
+  // Protocol-level WebSocket ping every 25s to prevent Cloudflare 100s idle timeout drops
+  const wsKeepAliveInterval = setInterval(() => {
+    for (const client of wss.clients) {
+      if (wsAliveMap.get(client) === false) {
+        client.terminate();
+        continue;
+      }
+      wsAliveMap.set(client, false);
+      if (client.readyState === WebSocket.OPEN) {
+        client.ping();
+      }
+    }
+  }, 25_000);
+
+  wss.on('close', () => {
+    clearInterval(wsKeepAliveInterval);
+  });
 
   wss.on('connection', (ws: WebSocket) => {
     let boundSession: ClientSession | null = null;
     let isAdminSocket = false;
+    wsAliveMap.set(ws, true);
+
+    ws.on('pong', () => {
+      wsAliveMap.set(ws, true);
+    });
+
+    ws.on('error', () => {
+      // Ignore abrupt proxy socket resets
+    });
 
     const authTimeout = setTimeout(() => {
       if (!boundSession && !isAdminSocket) {
@@ -803,6 +1780,7 @@ async function startServer() {
           sendJson(ws, {
             type: 'auth:ok',
             worldNumber: ticket.worldNumber,
+            mobileNumber: account.mobileNumber ?? null,
           });
           broadcastAdminSnapshot();
           return;
@@ -855,22 +1833,13 @@ async function startServer() {
       }
 
       if (type === 'call:offer') {
-        const target =
-          typeof msg.to === 'string' ? msg.to.trim().toUpperCase() : '';
+        const rawTarget = typeof msg.to === 'string' ? msg.to.trim() : '';
         const sdp = msg.sdp;
 
-        if (!WORLD_NUMBER_REGEX.test(target) || !sdp) {
+        if (!rawTarget || !sdp) {
           sendJson(ws, {
             type: 'call:error',
             message: 'Numéro destinataire invalide.',
-          });
-          return;
-        }
-
-        if (target === boundSession.worldNumber) {
-          sendJson(ws, {
-            type: 'call:error',
-            message: 'Vous ne pouvez pas appeler votre propre numéro.',
           });
           return;
         }
@@ -883,13 +1852,23 @@ async function startServer() {
           return;
         }
 
-        const targetAccount = await findPhoneAccountByNumber(target);
+        const targetAccount = await findPhoneAccountByDialTarget(rawTarget);
         if (!targetAccount) {
           sendJson(ws, {
             type: 'call:unavailable',
-            to: target,
+            to: rawTarget,
             reason: 'not_found',
-            message: 'Ce numéro WORLD CALL n’existe pas.',
+            message:
+              'Ce numéro n’utilise pas NETCALL. Les appels sont réservés aux utilisateurs NETCALL.',
+          });
+          return;
+        }
+
+        const target = targetAccount.worldNumber;
+        if (target === boundSession.worldNumber) {
+          sendJson(ws, {
+            type: 'call:error',
+            message: 'Vous ne pouvez pas appeler votre propre numéro.',
           });
           return;
         }
@@ -899,13 +1878,18 @@ async function startServer() {
             type: 'call:unavailable',
             to: target,
             reason: 'suspended',
-            message: 'Ce numéro est temporairement indisponible.',
+            message: 'Ce correspondant est temporairement indisponible.',
           });
           return;
         }
 
-        const blocked = await isNumberBlocked(target, boundSession.worldNumber);
-        if (blocked) {
+        const callerAccount = await findPhoneAccountByNumber(boundSession.worldNumber);
+        const blockedByTarget = await isNumberBlocked(
+          target,
+          boundSession.worldNumber,
+          callerAccount?.mobileNumber
+        );
+        if (blockedByTarget) {
           await createCallLog({
             callerNumber: boundSession.worldNumber,
             calleeNumber: target,
@@ -915,7 +1899,7 @@ async function startServer() {
             type: 'call:unavailable',
             to: target,
             reason: 'blocked',
-            message: 'Appel refusé par le destinataire.',
+            message: 'Correspondant indisponible.',
           });
           broadcastAdminSnapshot();
           return;
@@ -923,6 +1907,28 @@ async function startServer() {
 
         const targetSession = onlineClients.get(target);
         if (!targetSession) {
+          // Optionally send FCM background wake-up push if device registered token
+          const fcmKey = (process.env.FCM_SERVER_KEY || '').trim();
+          if (targetAccount.fcmToken && fcmKey) {
+            fetch('https://fcm.googleapis.com/fcm/send', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `key=${fcmKey}`,
+              },
+              body: JSON.stringify({
+                to: targetAccount.fcmToken,
+                priority: 'high',
+                data: {
+                  type: 'incoming_call',
+                  from: boundSession.worldNumber,
+                  fromMobile: callerAccount?.mobileNumber || '',
+                  fromName: callerAccount?.displayName || '',
+                },
+              }),
+            }).catch(() => undefined);
+          }
+
           await createCallLog({
             callerNumber: boundSession.worldNumber,
             calleeNumber: target,
@@ -932,7 +1938,7 @@ async function startServer() {
             type: 'call:unavailable',
             to: target,
             reason: 'offline',
-            message: 'Correspondant hors ligne pour le moment.',
+            message: 'La personne est hors ligne ou indisponible pour le moment.',
           });
           broadcastAdminSnapshot();
           return;
@@ -947,7 +1953,7 @@ async function startServer() {
           sendJson(ws, {
             type: 'call:busy',
             to: target,
-            message: 'Ligne occupée. Le correspondant est déjà en appel.',
+            message: 'Ligne occupée : le correspondant est déjà en appel.',
           });
           broadcastAdminSnapshot();
           return;
@@ -973,6 +1979,8 @@ async function startServer() {
         sendJson(targetSession.ws, {
           type: 'call:incoming',
           from: boundSession.worldNumber,
+          fromMobile: callerAccount?.mobileNumber ?? null,
+          fromName: callerAccount?.displayName ?? null,
           callId: callLog.id,
           sdp,
         });
@@ -980,6 +1988,8 @@ async function startServer() {
         sendJson(ws, {
           type: 'call:ringing',
           to: target,
+          toMobile: targetAccount.mobileNumber ?? null,
+          toName: targetAccount.displayName ?? null,
           callId: callLog.id,
         });
 
@@ -988,10 +1998,9 @@ async function startServer() {
       }
 
       if (type === 'call:answer') {
-        const target =
-          typeof msg.to === 'string' ? msg.to.trim().toUpperCase() : '';
         const sdp = msg.sdp;
-        if (!boundSession.inCallWith || boundSession.inCallWith !== target || !sdp) {
+        const target = boundSession.inCallWith;
+        if (!target || !sdp) {
           return;
         }
 
@@ -1022,10 +2031,23 @@ async function startServer() {
         return;
       }
 
+      if (type === 'call:renegotiate-offer' || type === 'call:renegotiate-answer') {
+        const target = boundSession.inCallWith;
+        if (!target || !msg.sdp) return;
+        const peer = onlineClients.get(target);
+        if (peer) {
+          sendJson(peer.ws, {
+            type,
+            from: boundSession.worldNumber,
+            sdp: msg.sdp,
+          });
+        }
+        return;
+      }
+
       if (type === 'call:ice-candidate') {
-        const target =
-          typeof msg.to === 'string' ? msg.to.trim().toUpperCase() : '';
-        if (!boundSession.inCallWith || boundSession.inCallWith !== target || !msg.candidate) {
+        const target = boundSession.inCallWith;
+        if (!target || !msg.candidate) {
           return;
         }
         const peer = onlineClients.get(target);
@@ -1040,9 +2062,8 @@ async function startServer() {
       }
 
       if (type === 'call:reject') {
-        const target =
-          typeof msg.to === 'string' ? msg.to.trim().toUpperCase() : '';
-        if (!boundSession.inCallWith || boundSession.inCallWith !== target) {
+        const target = boundSession.inCallWith;
+        if (!target) {
           return;
         }
         const callId = boundSession.activeCallId;
@@ -1053,6 +2074,14 @@ async function startServer() {
         boundSession.callStartedAt = null;
         boundSession.callAnsweredAt = null;
 
+        if (callId !== null) {
+          await updateCallLog(callId, {
+            status: 'rejected',
+            endedAt: new Date(),
+            durationSeconds: 0,
+          });
+        }
+
         if (peer && peer.inCallWith === boundSession.worldNumber) {
           peer.inCallWith = null;
           peer.activeCallId = null;
@@ -1061,14 +2090,6 @@ async function startServer() {
           sendJson(peer.ws, {
             type: 'call:rejected',
             from: boundSession.worldNumber,
-          });
-        }
-
-        if (callId !== null) {
-          await updateCallLog(callId, {
-            status: 'rejected',
-            endedAt: new Date(),
-            durationSeconds: 0,
           });
         }
 
@@ -1109,11 +2130,64 @@ async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
 
   if (!isProd) {
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
+    if (hmrDisabled) {
+      const noopViteClientJs = [
+        'import "/node_modules/vite/dist/client/env.mjs";',
+        'const sheetsMap = new Map();',
+        'let lastInsertedStyle;',
+        'export class ErrorOverlay extends HTMLElement {',
+        '  close() { this.parentNode?.removeChild(this); }',
+        '}',
+        'if (typeof customElements !== "undefined" && !customElements.get("vite-error-overlay")) {',
+        '  customElements.define("vite-error-overlay", ErrorOverlay);',
+        '}',
+        'export function updateStyle(id, content) {',
+        '  let style = sheetsMap.get(id);',
+        '  if (!style) {',
+        '    style = document.createElement("style");',
+        '    style.setAttribute("type", "text/css");',
+        '    style.setAttribute("data-vite-dev-id", id);',
+        '    style.textContent = content;',
+        '    if (!lastInsertedStyle) {',
+        '      document.head.appendChild(style);',
+        '      setTimeout(() => { lastInsertedStyle = undefined; }, 0);',
+        '    } else {',
+        '      lastInsertedStyle.insertAdjacentElement("afterend", style);',
+        '    }',
+        '    lastInsertedStyle = style;',
+        '  } else if (style.textContent !== content) {',
+        '    style.textContent = content;',
+        '  }',
+        '  sheetsMap.set(id, style);',
+        '}',
+        'export function removeStyle(id) {',
+        '  const style = sheetsMap.get(id);',
+        '  if (style) { style.remove(); sheetsMap.delete(id); }',
+        '}',
+        'export function createHotContext() {',
+        '  return { data: {}, accept() {}, acceptExports() {}, dispose() {}, prune() {}, invalidate() {}, on() {}, off() {}, send() {} };',
+        '}',
+        'export function injectQuery(url, queryToInject) {',
+        '  if (url[0] !== "." && url[0] !== "/") return url;',
+        '  const pathname = url.replace(/[?#].*$/, "");',
+        '  const { search, hash } = new URL(url, "http://vite.dev");',
+        '  return `${pathname}?${queryToInject}${search ? "&" + search.slice(1) : ""}${hash || ""}`;',
+        '}',
+      ].join('\n');
+
+      app.get('/@vite/client', (_req, res) => {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(noopViteClientJs);
+      });
+    }
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : undefined,
+        hmr: hmrDisabled ? false : { server },
+        ws: hmrDisabled ? false : { server },
       },
       appType: 'spa',
     });

@@ -58,7 +58,7 @@ export function ApkDownloadModal({ open, onClose }: ApkDownloadModalProps) {
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Télécharger WORLD CALL pour Android"
+      aria-label="Télécharger NETCALL pour Android"
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#071026]/65 p-0 sm:p-4 backdrop-blur-xs"
     >
       <div className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-white p-6 shadow-2xl">
@@ -69,10 +69,10 @@ export function ApkDownloadModal({ open, onClose }: ApkDownloadModalProps) {
             </div>
             <div>
               <h3 className="text-lg font-bold text-[#071026]">
-                WORLD CALL · APK &amp; PWA
+                NETCALL · APK Android &amp; PWA
               </h3>
               <p className="text-xs text-slate-500">
-                Application mobile Android et installation directe (PWA)
+                Application native Android Telecom + notifications d’appels
               </p>
             </div>
           </div>
@@ -114,14 +114,12 @@ export function ApkDownloadModal({ open, onClose }: ApkDownloadModalProps) {
               </a>
             </div>
           ) : (
-            <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 space-y-1.5">
+            <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 space-y-2">
               <p className="text-xs font-bold text-[#071026]">
-                Fichier APK dédié
+                Obtenir l’APK Android (.apk signé)
               </p>
-              <p className="text-xs text-slate-600">
-                Aucun fichier <span className="font-mono">.apk</span> n’est encore attaché sur le serveur (variable{' '}
-                <span className="font-mono">ANDROID_APK_URL</span> ou{' '}
-                <span className="font-mono">public/world-call.apk</span>). Utilisez l’installation PWA ci-dessous pour installer l’application immédiatement sur votre téléphone.
+              <p className="text-xs leading-relaxed text-slate-600">
+                Le projet Android natif Kotlin (avec intégration <span className="font-mono font-semibold">ConnectionService</span> et service d’appels en premier plan) ainsi que le workflow GitHub Actions sont inclus dans ce dépôt.
               </p>
             </div>
           )}
@@ -135,7 +133,7 @@ export function ApkDownloadModal({ open, onClose }: ApkDownloadModalProps) {
             {isInstalled ? (
               <div className="flex items-center gap-2 rounded-xl bg-emerald-50 px-3 py-2.5 text-xs font-semibold text-emerald-700">
                 <CheckCircle2 className="h-4 w-4 shrink-0" />
-                <span>WORLD CALL est déjà installée sur cet appareil.</span>
+                <span>NETCALL est déjà installée sur cet appareil.</span>
               </div>
             ) : isInstallable ? (
               <button

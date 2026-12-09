@@ -1,0 +1,67 @@
+name: Build WORLD CALL Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_url:
+        description: "URL HTTPS de votre serveur WORLD CALL déployé"
+        required: true
+        default: "https://ais-pre-xtlmptk6gps5agqbpnkmqd-590050011414.europe-west1.run.app"
+  push:
+    branches:
+      - main
+    paths:
+      - 'android/**'
+      - '.github/workflows/build-apk.yml'
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Generate Android signing keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore "${{ runner.temp }}/worldcall-release.jks" \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -alias worldcall \
+            -storepass worldcall2026 \
+            -keypass worldcall2026 \
+            -dname "CN=WORLD CALL, O=WORLD CALL, C=FR"
+
+      - name: Compile signed Release APK
+        working-directory: android
+        env:
+          WORLDCALL_URL: ${{ github.event.inputs.app_url || vars.WORLDCALL_APP_URL || 'https://ais-pre-xtlmptk6gps5agqbpnkmqd-590050011414.europe-west1.run.app' }}
+          WORLDCALL_KEYSTORE_PATH: ${{ runner.temp }}/worldcall-release.jks
+          WORLDCALL_KEYSTORE_PASSWORD: worldcall2026
+          WORLDCALL_KEY_ALIAS: worldcall
+          WORLDCALL_KEY_PASSWORD: worldcall2026
+        run: gradle assembleRelease --no-daemon
+
+      - name: Prepare WORLD-CALL.apk
+        run: |
+          cp android/app/build/outputs/apk/release/app-release.apk WORLD-CALL.apk
+
+      - name: Upload WORLD-CALL.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WORLD-CALL-APK
+          path: WORLD-CALL.apk
+          retention-days: 90

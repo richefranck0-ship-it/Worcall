@@ -1,5 +1,5 @@
-import { Request, Response, NextFunction } from 'express';
-import { DecodedIdToken } from 'firebase-admin/auth';
+import type { Request, Response, NextFunction } from 'express';
+import type { DecodedIdToken } from 'firebase-admin/auth';
 import { adminAuth } from '../lib/firebase-admin.ts';
 import {
   findPhoneAccountByNumber,
@@ -103,6 +103,10 @@ export const requireDeviceAuth = async (
   }
 };
 
+function normalizeHostHeader(value: string): string {
+  return value.trim().toLowerCase().replace(/:(80|443)$/, '');
+}
+
 export const verifyCsrfHeader = (
   req: Request,
   res: Response,
@@ -115,12 +119,17 @@ export const verifyCsrfHeader = (
 
   const customHeader = req.headers['x-requested-with'];
   const origin = req.headers.origin;
-  const host = (req.headers['x-forwarded-host'] || req.headers.host || '').toString();
+  const hostCandidates = [
+    ...(req.headers['x-forwarded-host'] || '').toString().split(','),
+    ...(req.headers.host || '').toString().split(','),
+  ]
+    .map(normalizeHostHeader)
+    .filter(Boolean);
 
-  if (origin && host) {
+  if (origin && hostCandidates.length > 0) {
     try {
-      const originHost = new URL(origin).host;
-      if (originHost !== host) {
+      const originHost = normalizeHostHeader(new URL(origin).host);
+      if (!hostCandidates.includes(originHost)) {
         return res.status(403).json({ error: 'Origine de requête non autorisée.' });
       }
     } catch {

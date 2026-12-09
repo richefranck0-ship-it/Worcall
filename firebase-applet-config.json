@@ -3,6 +3,7 @@
   "appId": "1:625988942099:web:5ba4fb3b674975271bc2e6",
   "apiKey": "AIzaSyBXWfX_YhY2kqEutheIpYdWYGN85fz-3B0",
   "authDomain": "jittery-gauge-jdrm3.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-0814dad0-3784-48fe-a1d7-813e960dcaa5",
   "storageBucket": "jittery-gauge-jdrm3.firebasestorage.app",
   "messagingSenderId": "625988942099",
   "measurementId": "",

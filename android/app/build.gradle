@@ -1,0 +1,67 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+def worldCallUrl = (project.findProperty('WORLDCALL_URL') ?: System.getenv('WORLDCALL_URL') ?: 'https://ais-pre-xtlmptk6gps5agqbpnkmqd-590050011414.europe-west1.run.app').toString()
+def keystorePath = System.getenv('WORLDCALL_KEYSTORE_PATH')
+def hasReleaseKeystore = keystorePath != null && file(keystorePath).exists()
+
+android {
+    namespace 'com.worldcall.app'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "com.worldcall.app"
+        minSdk 26
+        targetSdk 35
+        versionCode 2
+        versionName "1.1.0"
+
+        buildConfigField "String", "WORLDCALL_URL", "\"${worldCallUrl}\""
+    }
+
+    signingConfigs {
+        release {
+            if (hasReleaseKeystore) {
+                storeFile file(keystorePath)
+                storePassword System.getenv('WORLDCALL_KEYSTORE_PASSWORD') ?: 'worldcall2026'
+                keyAlias System.getenv('WORLDCALL_KEY_ALIAS') ?: 'worldcall'
+                keyPassword System.getenv('WORLDCALL_KEY_PASSWORD') ?: 'worldcall2026'
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (hasReleaseKeystore) {
+                signingConfig signingConfigs.release
+            } else {
+                signingConfig signingConfigs.debug
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core-ktx:1.15.0'
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.webkit:webkit:1.12.1'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0'
+}

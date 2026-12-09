@@ -1,0 +1,122 @@
+NETCALL — CAHIER DES CHARGES DU PROJET Version : 1.0
+
+1.  PRÉSENTATION NETCALL est une application Android de téléphonie par
+    Internet. Elle doit offrir une expérience proche de l’application
+    Téléphone d’Android, mais les appels sont possibles uniquement entre
+    les personnes qui utilisent NETCALL.
+
+2.  PRINCIPE DE FONCTIONNEMENT
+
+-   Aucun compte avec mot de passe ni formulaire d’inscription
+    traditionnel.
+-   Chaque utilisateur associe son numéro de téléphone à l’application.
+-   Le numéro doit être vérifié (par exemple par code SMS) afin d’éviter
+    l’usurpation d’identité.
+-   L’utilisateur peut ajouter des amis à partir de leur numéro.
+-   Les demandes d’ajout peuvent être acceptées ou refusées.
+-   Seuls les utilisateurs de NETCALL peuvent s’appeler.
+-   Les appels passent par Internet : Wi-Fi ou données mobiles.
+
+3.  INTERFACE PRINCIPALE Créer une interface familière, inspirée des
+    applications Téléphone Android, avec :
+
+-   Clavier numérique (0 à 9, *, #).
+-   Contacts et amis NETCALL.
+-   Favoris.
+-   Historique des appels.
+-   Appels manqués.
+-   Recherche de contacts.
+-   Profil et paramètres.
+
+4.  AJOUT ET GESTION DES AMIS
+
+-   Rechercher un utilisateur par son numéro vérifié.
+-   Envoyer une demande d’ajout.
+-   Accepter ou refuser une demande.
+-   Voir les amis disponibles, si leur statut est partagé.
+-   Supprimer ou bloquer un contact.
+-   Respecter la confidentialité : ne pas révéler les numéros à des
+    personnes non autorisées.
+
+5.  EXPÉRIENCE D’APPEL L’interface d’appel doit ressembler à celle d’un
+    appel téléphonique Android :
+
+-   Appel entrant avec nom ou numéro et photo facultative.
+-   Boutons pour accepter ou refuser.
+-   Écran d’appel en cours avec durée.
+-   Commandes micro, haut-parleur et raccrochage.
+-   Notifications d’appel entrant lorsque l’application est en
+    arrière-plan.
+-   Historique des appels et notifications d’appels manqués.
+
+L’intégration aux appels système Android doit utiliser les API Android
+appropriées (par exemple Android Telecom / ConnectionService ou les API
+recommandées pour la version Android ciblée). Le comportement exact
+dépend des autorisations et des restrictions du système.
+
+6.  FAIBLE CONSOMMATION INTERNET Priorité à des appels audio économes :
+
+-   Utiliser WebRTC et le codec Opus.
+-   Adapter le débit à la qualité du réseau.
+-   Éviter les transferts de données inutiles.
+-   Ne pas télécharger automatiquement de médias.
+-   Garder l’interface et les services en arrière-plan légers.
+-   Mesurer la consommation réelle sur Wi-Fi, 3G, 4G et réseaux
+    instables.
+
+La consommation dépend du débit choisi, de la qualité du réseau et des
+serveurs utilisés. Ne pas promettre une consommation fixe avant les
+tests. La vidéo doit être facultative et désactivée par défaut pour
+économiser les données.
+
+7.  APPELS EN ARRIÈRE-PLAN Pour recevoir un appel lorsque l’application
+    n’est pas ouverte :
+
+-   Mettre en place des notifications push haute priorité lorsque cela
+    est autorisé.
+-   Utiliser un service de signalisation fiable.
+-   Afficher l’écran d’appel entrant via l’intégration Android
+    appropriée.
+-   Gérer les autorisations, les restrictions de batterie et les
+    versions Android.
+-   Tester lorsque l’application est en arrière-plan, arrêtée par le
+    système et après redémarrage du téléphone.
+
+8.  TECHNOLOGIES ENVISAGÉES
+
+-   Kotlin : application Android native.
+-   WebRTC : transport audio/vidéo en temps réel.
+-   Supabase : stockage des profils, numéros vérifiés, relations
+    d’amitié et historique nécessaire.
+-   Firebase Cloud Messaging : notifications push.
+-   Android Telecom : intégration à l’expérience d’appel Android.
+-   Serveur de signalisation : mise en relation des utilisateurs et
+    négociation des appels.
+
+9.  SÉCURITÉ ET CONFIDENTIALITÉ
+
+-   Vérifier la propriété du numéro.
+-   Chiffrer les communications selon les mécanismes pris en charge par
+    WebRTC.
+-   Protéger les données personnelles et limiter leur collecte.
+-   Prévoir blocage et signalement des abus.
+-   Demander uniquement les autorisations Android nécessaires.
+-   Ne jamais permettre d’appeler un numéro ordinaire : NETCALL est
+    réservé aux utilisateurs NETCALL.
+
+10. PLAN DE DÉVELOPPEMENT Étape 1 : créer l’application Android native
+    et l’interface Téléphone. Étape 2 : mettre en place la vérification
+    du numéro. Étape 3 : créer les contacts, demandes d’amis et statuts.
+    Étape 4 : développer les appels audio WebRTC entre deux
+    utilisateurs. Étape 5 : intégrer les appels entrants et l’écran
+    système Android. Étape 6 : optimiser la consommation de données et
+    la batterie. Étape 7 : tester sur plusieurs téléphones et versions
+    Android. Étape 8 : ajouter la vidéo facultative et publier une
+    version stable.
+
+11. OBJECTIF FINAL Livrer une véritable application Android NETCALL,
+    légère et fiable, avec une interface proche du téléphone classique,
+    des appels audio via Internet, une gestion d’amis par numéro et des
+    notifications d’appels entrants. Une simple page Web ou une WebView
+    ne suffit pas pour obtenir toute l’intégration téléphonique Android
+    demandée.
