@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       app_url:
-        description: "URL HTTPS de votre serveur WORLD CALL déployé"
+        description: "URL HTTPS de WORLD CALL"
         required: true
         default: "https://ais-pre-xtlmptk6gps5agqbpnkmqd-590050011414.europe-west1.run.app"
   push:
@@ -17,6 +17,7 @@ on:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -29,6 +30,12 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses
+        run: yes | sdkmanager --licenses
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -56,8 +63,7 @@ jobs:
         run: gradle assembleRelease --no-daemon
 
       - name: Prepare WORLD-CALL.apk
-        run: |
-          cp android/app/build/outputs/apk/release/app-release.apk WORLD-CALL.apk
+        run: cp android/app/build/outputs/apk/release/app-release.apk WORLD-CALL.apk
 
       - name: Upload WORLD-CALL.apk artifact
         uses: actions/upload-artifact@v4
