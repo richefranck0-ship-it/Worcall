@@ -8,14 +8,17 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.speech.tts.TextToSpeech
 import android.telecom.PhoneAccount
 import android.telecom.PhoneAccountHandle
 import android.telecom.TelecomManager
+import java.util.Locale
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -31,7 +34,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     companion object {
         private const val REQ_PERMISSIONS = 1001
@@ -47,6 +50,18 @@ class MainActivity : AppCompatActivity() {
     private var pendingWebResources: Array<String> = emptyArray()
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var phoneAccountHandle: PhoneAccountHandle? = null
+    private var tts: TextToSpeech? = null
+    private var ttsReady: Boolean = false
+    private var pendingSpeechText: String? = null
+
+    @Volatile
+    private var isAppInForeground: Boolean = false
+
+    @Volatile
+    private var pendingCallAction: String = ""
+
+    @Volatile
+    private var pendingCallActionAt: Long = 0L
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -67,10 +82,10 @@ class MainActivity : AppCompatActivity() {
             val action = intent?.action ?: return
             when (action) {
                 ACTION_ACCEPT_CALL, NetCallConnectionService.ACTION_TELECOM_ANSWER -> {
-                    dispatchActionToWeb("accept")
+                    queueAndDispatchAction("accept")
                 }
                 ACTION_REJECT_CALL, NetCallConnectionService.ACTION_TELECOM_REJECT -> {
-                    dispatchActionToWeb("reject")
+                    queueAndDispatchAction("reject")
                 }
                 ACTION_HANGUP_CALL, NetCallConnectionService.ACTION_TELECOM_DISCONNECT -> {
                     dispatchActionToWeb("hangup")
@@ -84,8 +99,10 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         NetCallCallService.ensureChannels(this)
+        NetCallBackgroundService.ensureChannel(this)
         registerTelecomAccount()
         requestStartupPermissions()
+        tts = TextToSpeech(applicationContext, this)
 
         webView = WebView(this)
         setContentView(webView)
@@ -221,13 +238,13 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
 
+        handleIntentAction(intent)
+
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
         } else {
             webView.loadUrl(BuildConfig.WORLDCALL_URL)
         }
-
-        handleIntentAction(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -238,10 +255,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleIntentAction(intent: Intent?) {
         when (intent?.action) {
-            ACTION_ACCEPT_CALL -> dispatchActionToWeb("accept")
-            ACTION_REJECT_CALL -> dispatchActionToWeb("reject")
+            ACTION_ACCEPT_CALL -> queueAndDispatchAction("accept")
+            ACTION_REJECT_CALL -> queueAndDispatchAction("reject")
             ACTION_HANGUP_CALL -> dispatchActionToWeb("hangup")
         }
+    }
+
+    private fun queueAndDispatchAction(action: String) {
+        pendingCallAction = action
+        pendingCallActionAt = System.currentTimeMillis()
+        dispatchActionToWeb(action)
     }
 
     private fun dispatchActionToWeb(action: String) {
@@ -318,9 +341,46 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        isAppInForeground = true
+        ensureBackgroundServiceStarted()
+    }
+
     override fun onPause() {
+        isAppInForeground = false
         CookieManager.getInstance().flush()
         super.onPause()
+    }
+
+    override fun onInit(status: Int) {
+        if (status == TextToSpeech.SUCCESS) {
+            val engine = tts ?: return
+            val frResult = engine.setLanguage(Locale.FRENCH)
+            if (frResult == TextToSpeech.LANG_MISSING_DATA || frResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                engine.language = Locale.getDefault()
+            }
+            engine.setSpeechRate(0.96f)
+            ttsReady = true
+            val queued = pendingSpeechText
+            pendingSpeechText = null
+            if (!queued.isNullOrBlank()) {
+                speakWithAndroidTts(queued)
+            }
+        }
+    }
+
+    private fun speakWithAndroidTts(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        if (!ttsReady || tts == null) {
+            pendingSpeechText = clean
+            return
+        }
+        val params = Bundle().apply {
+            putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
+        }
+        tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, params, "netcall_voice_${System.currentTimeMillis()}")
     }
 
     override fun onDestroy() {
@@ -328,7 +388,31 @@ class MainActivity : AppCompatActivity() {
             unregisterReceiver(callActionReceiver)
         } catch (_: Exception) {
         }
+        try {
+            tts?.stop()
+            tts?.shutdown()
+            tts = null
+            ttsReady = false
+        } catch (_: Exception) {
+        }
         super.onDestroy()
+    }
+
+    private fun ensureBackgroundServiceStarted(forceRefresh: Boolean = false) {
+        val prefs = getSharedPreferences(NetCallBackgroundService.PREFS_NAME, Context.MODE_PRIVATE)
+        val wakeToken = prefs.getString(NetCallBackgroundService.KEY_WAKE_TOKEN, "") ?: ""
+        if (wakeToken.isBlank()) return
+        val svcIntent = Intent(this, NetCallBackgroundService::class.java).apply {
+            action = if (forceRefresh) {
+                NetCallBackgroundService.ACTION_REFRESH_TOKEN
+            } else {
+                NetCallBackgroundService.ACTION_START
+            }
+        }
+        try {
+            ContextCompat.startForegroundService(this, svcIntent)
+        } catch (_: Exception) {
+        }
     }
 
     private fun startCallService(action: String, number: String, label: String) {
@@ -342,9 +426,45 @@ class MainActivity : AppCompatActivity() {
 
     inner class NetCallAndroidBridge {
         @JavascriptInterface
+        fun syncSession(worldNumber: String, wakeToken: String) {
+            if (wakeToken.isBlank()) return
+            val prefs = getSharedPreferences(NetCallBackgroundService.PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit()
+                .putString(NetCallBackgroundService.KEY_WORLD_NUMBER, worldNumber)
+                .putString(NetCallBackgroundService.KEY_WAKE_TOKEN, wakeToken)
+                .apply()
+            runOnUiThread {
+                ensureBackgroundServiceStarted(forceRefresh = true)
+            }
+        }
+
+        @JavascriptInterface
+        fun consumePendingAction(): String {
+            val action = pendingCallAction
+            val ageMs = System.currentTimeMillis() - pendingCallActionAt
+            pendingCallAction = ""
+            pendingCallActionAt = 0L
+            return if (action.isNotBlank() && ageMs in 0..45_000L) action else ""
+        }
+
+        @JavascriptInterface
         fun onIncomingCall(fromNumber: String, callerLabel: String) {
             runOnUiThread {
-                startCallService(NetCallCallService.ACTION_INCOMING, fromNumber, callerLabel)
+                // Only show native full-screen UI & CallStyle banner when app is NOT open on screen
+                if (!isAppInForeground) {
+                    startCallService(NetCallCallService.ACTION_INCOMING, fromNumber, callerLabel)
+                    try {
+                        val incomingIntent = Intent(this@MainActivity, IncomingCallActivity::class.java).apply {
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                Intent.FLAG_ACTIVITY_CLEAR_TOP
+                            putExtra(NetCallCallService.EXTRA_NUMBER, fromNumber)
+                            putExtra(NetCallCallService.EXTRA_LABEL, callerLabel)
+                        }
+                        startActivity(incomingIntent)
+                    } catch (_: Exception) {
+                    }
+                }
                 try {
                     val handle = phoneAccountHandle ?: return@runOnUiThread
                     val tm = getSystemService(Context.TELECOM_SERVICE) as TelecomManager
@@ -361,7 +481,10 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun onOutgoingCall(toNumber: String, calleeLabel: String) {
             runOnUiThread {
-                startCallService(NetCallCallService.ACTION_OUTGOING, toNumber, calleeLabel)
+                // Avoid dropping a heads-up notification while the user is already inside the app
+                if (!isAppInForeground) {
+                    startCallService(NetCallCallService.ACTION_OUTGOING, toNumber, calleeLabel)
+                }
                 try {
                     val handle = phoneAccountHandle ?: return@runOnUiThread
                     val tm = getSystemService(Context.TELECOM_SERVICE) as TelecomManager
@@ -379,6 +502,8 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun onCallConnected(peerNumber: String, peerLabel: String) {
             runOnUiThread {
+                pendingCallAction = ""
+                sendBroadcast(Intent(IncomingCallActivity.ACTION_CLOSE_INCOMING_UI).setPackage(packageName))
                 NetCallConnectionService.markConnected()
                 startCallService(NetCallCallService.ACTION_CONNECTED, peerNumber, peerLabel)
             }
@@ -387,6 +512,12 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun onCallEnded(reason: String) {
             runOnUiThread {
+                pendingCallAction = ""
+                if (reason == "idle") {
+                    pendingSpeechText = null
+                    tts?.stop()
+                }
+                sendBroadcast(Intent(IncomingCallActivity.ACTION_CLOSE_INCOMING_UI).setPackage(packageName))
                 NetCallConnectionService.endActiveConnection()
                 val svcIntent = Intent(this@MainActivity, NetCallCallService::class.java).apply {
                     action = NetCallCallService.ACTION_ENDED
@@ -396,10 +527,34 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun speak(text: String) {
+            runOnUiThread {
+                speakWithAndroidTts(text)
+            }
+        }
+
+        @JavascriptInterface
+        fun stopSpeaking() {
+            runOnUiThread {
+                pendingSpeechText = null
+                tts?.stop()
+            }
+        }
+
+        @JavascriptInterface
         fun onMissedCall(peerNumber: String, peerLabel: String) {
             runOnUiThread {
+                pendingCallAction = ""
+                sendBroadcast(Intent(IncomingCallActivity.ACTION_CLOSE_INCOMING_UI).setPackage(packageName))
                 NetCallConnectionService.endActiveConnection()
-                startCallService(NetCallCallService.ACTION_MISSED, peerNumber, peerLabel)
+                if (!isAppInForeground) {
+                    startCallService(NetCallCallService.ACTION_MISSED, peerNumber, peerLabel)
+                } else {
+                    val svcIntent = Intent(this@MainActivity, NetCallCallService::class.java).apply {
+                        action = NetCallCallService.ACTION_ENDED
+                    }
+                    startService(svcIntent)
+                }
             }
         }
 
@@ -416,17 +571,24 @@ class MainActivity : AppCompatActivity() {
                 try {
                     val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                     if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-                        val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                        startActivity(intent)
+                        val directIntent = Intent(
+                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:$packageName")
+                        )
+                        startActivity(directIntent)
                     }
                 } catch (_: Exception) {
+                    try {
+                        startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    } catch (_: Exception) {
+                    }
                 }
             }
         }
 
         @JavascriptInterface
         fun getFcmToken(): String {
-            val prefs = getSharedPreferences("netcall_prefs", Context.MODE_PRIVATE)
+            val prefs = getSharedPreferences(NetCallBackgroundService.PREFS_NAME, Context.MODE_PRIVATE)
             return prefs.getString("fcm_token", "") ?: ""
         }
     }

@@ -128,7 +128,8 @@ async function applyAudioBitrateLimit(
 }
 
 function showBrowserNotification(title: string, body: string) {
-  if (typeof window === 'undefined' || !('Notification' in window)) return;
+  if (typeof window === 'undefined' || window.NetCallAndroid) return;
+  if (!('Notification' in window)) return;
   if (Notification.permission !== 'granted') return;
   try {
     new Notification(title, {
@@ -244,6 +245,8 @@ export function useWorldCall() {
   const audioPrefsRef = useRef(audioPrefs);
   const worldNumberRef = useRef<string | null>(null);
   const latestCallBytesRef = useRef<number>(0);
+  const acceptIncomingCallRef = useRef<() => Promise<void>>(async () => undefined);
+  const rejectIncomingCallRef = useRef<() => void>(() => undefined);
 
   useEffect(() => {
     audioPrefsRef.current = audioPrefs;
@@ -704,13 +707,19 @@ export function useWorldCall() {
           ringTimeoutRef.current = window.setTimeout(() => {
             if (callStateRef.current === 'ringing') {
               sendWs({ type: 'call:cancel' });
-              soundEngine.playHangupTone();
               void refreshHistory();
-              showEndedOverlay({
-                reason: 'offline',
-                title: 'Aucune réponse',
-                message: 'Le correspondant ne répond pas pour le moment.',
-              });
+              showEndedOverlay(
+                {
+                  reason: 'offline',
+                  title: 'Aucune réponse',
+                  message: '',
+                  hasVoiceNotice: true,
+                },
+                8500
+              );
+              soundEngine.speakUnavailableNotice(
+                'Votre correspondant ne répond pas pour le moment. Veuillez réessayer plus tard.'
+              );
             }
           }, 45_000);
           return;
@@ -745,6 +754,16 @@ export function useWorldCall() {
           setCallState('incoming');
 
           const callerLabel = fromName || displayPeer;
+          const pendingAction = window.NetCallAndroid?.consumePendingAction?.() || '';
+          if (pendingAction === 'accept') {
+            void acceptIncomingCallRef.current();
+            return;
+          }
+          if (pendingAction === 'reject') {
+            rejectIncomingCallRef.current();
+            return;
+          }
+
           window.NetCallAndroid?.onIncomingCall?.(displayPeer, callerLabel);
           if (typeof document !== 'undefined' && document.hidden) {
             showBrowserNotification(
@@ -847,56 +866,61 @@ export function useWorldCall() {
           type === 'call:unavailable' ||
           type === 'call:error'
         ) {
-          soundEngine.playHangupTone();
           void refreshHistory();
 
           let endInfo: CallEndInfo;
+          let voiceMessage: string | null = null;
+
           if (type === 'call:rejected') {
             endInfo = {
               reason: 'rejected',
               title: 'Appel refusé',
-              message: 'Le correspondant a refusé l’appel.',
+              message: '',
+              hasVoiceNotice: true,
             };
+            voiceMessage =
+              'Votre correspondant n’est pas disponible pour prendre votre appel.';
           } else if (type === 'call:busy') {
             endInfo = {
               reason: 'busy',
               title: 'Ligne occupée',
-              message:
-                typeof msg.message === 'string'
-                  ? msg.message
-                  : 'Le correspondant est déjà en communication.',
+              message: '',
+              hasVoiceNotice: true,
             };
+            voiceMessage =
+              'La ligne de votre correspondant est actuellement occupée. Veuillez patienter ou rappeler plus tard.';
           } else if (type === 'call:unavailable') {
             const r = typeof msg.reason === 'string' ? msg.reason : 'offline';
             if (r === 'not_found') {
               endInfo = {
                 reason: 'not_found',
-                title: 'Numéro hors NETCALL',
-                message:
-                  typeof msg.message === 'string'
-                    ? msg.message
-                    : 'Ce numéro n’utilise pas NETCALL.',
+                title: 'Numéro non attribué',
+                message: '',
+                hasVoiceNotice: true,
               };
+              voiceMessage =
+                'Le numéro composé n’est pas connecté sur NETCALL. Veuillez vérifier le numéro.';
             } else if (r === 'blocked' || r === 'suspended') {
               endInfo = {
                 reason: r,
                 title: 'Correspondant indisponible',
-                message:
-                  typeof msg.message === 'string'
-                    ? msg.message
-                    : 'Impossible de joindre ce correspondant.',
+                message: '',
+                hasVoiceNotice: true,
               };
+              voiceMessage =
+                'Votre correspondant est actuellement indisponible.';
             } else {
               endInfo = {
                 reason: 'offline',
                 title: 'Correspondant indisponible',
-                message:
-                  typeof msg.message === 'string'
-                    ? msg.message
-                    : 'La personne est hors ligne ou indisponible pour le moment.',
+                message: '',
+                hasVoiceNotice: true,
               };
+              voiceMessage =
+                'Votre correspondant n’est pas connecté ou est indisponible pour le moment. Veuillez réessayer plus tard.';
             }
           } else {
+            soundEngine.playHangupTone();
             endInfo = {
               reason: 'error',
               title: 'Appel impossible',
@@ -907,7 +931,10 @@ export function useWorldCall() {
             };
           }
 
-          showEndedOverlay(endInfo, 6000);
+          showEndedOverlay(endInfo, voiceMessage ? 8500 : 6000);
+          if (voiceMessage) {
+            soundEngine.speakUnavailableNotice(voiceMessage);
+          }
           return;
         }
 
@@ -966,6 +993,12 @@ export function useWorldCall() {
               });
               if (res.ok) {
                 const data = await res.json();
+                if (data.wakeToken && worldNumberRef.current) {
+                  window.NetCallAndroid?.syncSession?.(
+                    worldNumberRef.current,
+                    data.wakeToken
+                  );
+                }
                 if (data.wsTicket) {
                   connectWebSocket(data.wsTicket, false);
                 }
@@ -1122,6 +1155,9 @@ export function useWorldCall() {
         }
         setIsSuspended(false);
         shouldReconnectRef.current = true;
+        if (data.wakeToken && data.worldNumber) {
+          window.NetCallAndroid?.syncSession?.(data.worldNumber, data.wakeToken);
+        }
         connectWebSocket(data.wsTicket, false);
         void refreshContacts(data.worldNumber);
         void refreshFriends();
@@ -1153,6 +1189,12 @@ export function useWorldCall() {
         });
         if (res.ok && active) {
           const data = await res.json();
+          if (data.wakeToken && worldNumberRef.current) {
+            window.NetCallAndroid?.syncSession?.(
+              worldNumberRef.current,
+              data.wakeToken
+            );
+          }
           if (data.wsTicket) {
             connectWebSocket(data.wsTicket, false);
           }
@@ -1536,6 +1578,14 @@ export function useWorldCall() {
   }, [cleanupCallMedia, refreshHistory, sendWs]);
 
   useEffect(() => {
+    acceptIncomingCallRef.current = acceptIncomingCall;
+  }, [acceptIncomingCall]);
+
+  useEffect(() => {
+    rejectIncomingCallRef.current = rejectIncomingCall;
+  }, [rejectIncomingCall]);
+
+  useEffect(() => {
     window.__netcallHandleAndroidAction = (action) => {
       if (action === 'accept') {
         void acceptIncomingCall();
@@ -1840,6 +1890,9 @@ export function useWorldCall() {
         }
         if (data.referral) {
           setReferral(data.referral);
+        }
+        if (data.wakeToken && data.worldNumber) {
+          window.NetCallAndroid?.syncSession?.(data.worldNumber, data.wakeToken);
         }
         if (data.wsTicket) {
           shouldReconnectRef.current = true;
@@ -2353,6 +2406,9 @@ export function useWorldCall() {
         setIsSuspended(false);
         localStorage.setItem(`worldcall_migrated_${data.worldNumber}`, '1');
         shouldReconnectRef.current = true;
+        if (data.wakeToken && data.worldNumber) {
+          window.NetCallAndroid?.syncSession?.(data.worldNumber, data.wakeToken);
+        }
         connectWebSocket(data.wsTicket, true);
         void refreshContacts();
         void refreshFriends();

@@ -63,13 +63,16 @@ import {
 import {
   generateDeviceToken,
   generateRecoveryCode,
+  generateWakeToken,
   hashRecoveryCode,
   parseCookies,
   parseDeviceCookie,
+  parseWakeToken,
   sha256Hex,
   signDeviceCookie,
   timingSafeHexEquals,
   verifyRecoveryCode,
+  verifyWakeToken,
 } from './src/server/crypto.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -96,9 +99,50 @@ interface ClientSession {
   windowResetAt: number;
 }
 
+interface PendingWakeCall {
+  callAttemptId: string;
+  callId: number;
+  callerNumber: string;
+  callerMobile: string | null;
+  callerName: string | null;
+  calleeNumber: string;
+  sdp: unknown;
+  pendingCandidates: unknown[];
+  startedAtMs: number;
+  timeoutHandle: NodeJS.Timeout;
+}
+
 const wsTickets = new Map<string, WsTicket>();
 const onlineClients = new Map<string, ClientSession>();
+const wakeClients = new Map<string, Set<WebSocket>>();
+const pendingWakeCalls = new Map<string, PendingWakeCall>();
 const adminSockets = new Set<WebSocket>();
+
+function sendWakeSignal(worldNumber: string, payload: unknown): number {
+  const sockets = wakeClients.get(worldNumber);
+  if (!sockets || sockets.size === 0) return 0;
+  let delivered = 0;
+  for (const ws of sockets) {
+    if (ws.readyState === WebSocket.OPEN) {
+      sendJson(ws, payload);
+      delivered += 1;
+    }
+  }
+  return delivered;
+}
+
+function disconnectWakeSockets(worldNumber: string, reason: string) {
+  const sockets = wakeClients.get(worldNumber);
+  if (!sockets) return;
+  for (const ws of sockets) {
+    try {
+      ws.close(4008, reason);
+    } catch {
+      // Ignore close error
+    }
+  }
+  wakeClients.delete(worldNumber);
+}
 
 function issueWsTicket(ticket: Omit<WsTicket, 'expiresAt'>): string {
   const token = crypto.randomBytes(24).toString('hex');
@@ -249,6 +293,21 @@ async function finalizeActiveCall(
   }
 
   if (peerNumber) {
+    const pendingWake = pendingWakeCalls.get(peerNumber);
+    if (pendingWake && pendingWake.callerNumber === session.worldNumber) {
+      clearTimeout(pendingWake.timeoutHandle);
+      pendingWakeCalls.delete(peerNumber);
+      sendWakeSignal(peerNumber, {
+        type: 'wake:cancel',
+        callAttemptId: pendingWake.callAttemptId,
+        missed: !answeredAt,
+        callerLabel:
+          pendingWake.callerName ||
+          pendingWake.callerMobile ||
+          pendingWake.callerNumber,
+      });
+    }
+
     const peer = onlineClients.get(peerNumber);
     if (peer && peer.inCallWith === session.worldNumber) {
       peer.inCallWith = null;
@@ -363,6 +422,10 @@ async function startServer() {
               kind: 'user',
               worldNumber: existing.worldNumber,
             });
+            const wakeToken = generateWakeToken(
+              existing.worldNumber,
+              existing.deviceTokenHash
+            );
             return res.json({
               worldNumber: existing.worldNumber,
               mobileNumber: existing.mobileNumber ?? null,
@@ -380,6 +443,7 @@ async function startServer() {
               isNew: false,
               isSuspended: false,
               wsTicket,
+              wakeToken,
             });
           }
         }
@@ -411,6 +475,10 @@ async function startServer() {
         kind: 'user',
         worldNumber: created.worldNumber,
       });
+      const wakeToken = generateWakeToken(
+        created.worldNumber,
+        created.deviceTokenHash
+      );
 
       broadcastAdminSnapshot();
 
@@ -432,6 +500,7 @@ async function startServer() {
         isNew: true,
         isSuspended: false,
         wsTicket,
+        wakeToken,
       });
     } catch (error) {
       console.error('Error in /api/device/init:', error);
@@ -628,6 +697,7 @@ async function startServer() {
             oldReclaimedSess.ws.close(4009, 'Re-linked on another device');
             onlineClients.delete(activeWorldNumber);
           }
+          disconnectWakeSockets(activeWorldNumber, 'Re-linked on another device');
 
           const oldTempSess = onlineClients.get(result.reclaimedFrom);
           if (oldTempSess) {
@@ -635,6 +705,7 @@ async function startServer() {
             oldTempSess.ws.close(4009, 'Migrated to reclaimed line');
             onlineClients.delete(result.reclaimedFrom);
           }
+          disconnectWakeSockets(result.reclaimedFrom, 'Migrated to reclaimed line');
 
           setDeviceCookie(req, res, activeWorldNumber, newDeviceToken);
           wsTicket = issueWsTicket({
@@ -643,6 +714,9 @@ async function startServer() {
           });
         }
 
+        const wakeToken = activeAccount
+          ? generateWakeToken(activeWorldNumber, activeAccount.deviceTokenHash)
+          : undefined;
         const referralInfo = await getReferralInfoForAccount(activeWorldNumber);
 
         broadcastAdminSnapshot();
@@ -663,6 +737,7 @@ async function startServer() {
             : undefined,
           referral: referralInfo,
           wsTicket,
+          wakeToken,
         });
       } catch (error) {
         console.error('Error in /api/device/verify-mobile:', error);
@@ -837,7 +912,10 @@ async function startServer() {
         kind: 'user',
         worldNumber: req.worldNumber!,
       });
-      res.json({ wsTicket });
+      const wakeToken = req.deviceTokenHash
+        ? generateWakeToken(req.worldNumber!, req.deviceTokenHash)
+        : undefined;
+      res.json({ wsTicket, wakeToken });
     }
   );
 
@@ -909,12 +987,17 @@ async function startServer() {
         oldSession.ws.close(4008, 'Recovered on another device');
         onlineClients.delete(account.worldNumber);
       }
+      disconnectWakeSockets(account.worldNumber, 'Recovered on another device');
 
       setDeviceCookie(req, res, account.worldNumber, newDeviceToken);
       const wsTicket = issueWsTicket({
         kind: 'user',
         worldNumber: account.worldNumber,
       });
+      const wakeToken = generateWakeToken(
+        account.worldNumber,
+        newDeviceTokenHash
+      );
 
       const referralInfo = await getReferralInfoForAccount(account.worldNumber);
 
@@ -932,6 +1015,7 @@ async function startServer() {
         },
         referral: referralInfo,
         wsTicket,
+        wakeToken,
       });
     } catch (error) {
       console.error('Error in /api/device/recover:', error);
@@ -1567,6 +1651,7 @@ async function startServer() {
             onlineClients.delete(target);
             await setPhoneAccountOnline(target, false);
           }
+          disconnectWakeSockets(target, 'Account suspended');
         }
 
         broadcastAdminSnapshot();
@@ -1596,6 +1681,7 @@ async function startServer() {
           await setPhoneAccountOnline(target, false);
           broadcastAdminSnapshot();
         }
+        disconnectWakeSockets(target, 'Disconnected by admin');
         res.json({ ok: true });
       } catch (error) {
         console.error('Error disconnecting user:', error);
@@ -1619,6 +1705,7 @@ async function startServer() {
           live.ws.close(4003, 'Account deleted');
           onlineClients.delete(target);
         }
+        disconnectWakeSockets(target, 'Account deleted');
         await deletePhoneAccount(target);
         broadcastAdminSnapshot();
         res.json({ ok: true });
@@ -1641,6 +1728,13 @@ async function startServer() {
           });
           sess.ws.close(4003, 'Platform reset');
           onlineClients.delete(worldNum);
+        }
+        for (const [worldNum] of wakeClients.entries()) {
+          disconnectWakeSockets(worldNum, 'Platform reset');
+        }
+        for (const [callee, pending] of pendingWakeCalls.entries()) {
+          clearTimeout(pending.timeoutHandle);
+          pendingWakeCalls.delete(callee);
         }
         for (const [token, ticket] of wsTickets.entries()) {
           if (ticket.kind === 'user') wsTickets.delete(token);
@@ -1691,6 +1785,7 @@ async function startServer() {
 
   wss.on('connection', (ws: WebSocket) => {
     let boundSession: ClientSession | null = null;
+    let boundWakeWorldNumber: string | null = null;
     let isAdminSocket = false;
     wsAliveMap.set(ws, true);
 
@@ -1703,7 +1798,7 @@ async function startServer() {
     });
 
     const authTimeout = setTimeout(() => {
-      if (!boundSession && !isAdminSocket) {
+      if (!boundSession && !boundWakeWorldNumber && !isAdminSocket) {
         ws.close(4001, 'Authentication timeout');
       }
     }, 10_000);
@@ -1718,7 +1813,54 @@ async function startServer() {
 
       const type = typeof msg.type === 'string' ? msg.type : '';
 
-      if (!boundSession && !isAdminSocket) {
+      if (!boundSession && !boundWakeWorldNumber && !isAdminSocket) {
+        if (type === 'wake-auth') {
+          const wakeToken =
+            typeof msg.wakeToken === 'string' ? msg.wakeToken.trim() : '';
+          const parsedWake = parseWakeToken(wakeToken);
+          if (!parsedWake) {
+            ws.close(4001, 'Invalid wake token');
+            return;
+          }
+          const account = await findPhoneAccountByNumber(parsedWake.worldNumber);
+          if (
+            !account ||
+            account.isSuspended ||
+            !verifyWakeToken(wakeToken, account.deviceTokenHash)
+          ) {
+            ws.close(4003, 'Wake unauthorized');
+            return;
+          }
+
+          clearTimeout(authTimeout);
+          boundWakeWorldNumber = account.worldNumber;
+          let set = wakeClients.get(account.worldNumber);
+          if (!set) {
+            set = new Set();
+            wakeClients.set(account.worldNumber, set);
+          }
+          set.add(ws);
+
+          sendJson(ws, {
+            type: 'wake:ok',
+            worldNumber: account.worldNumber,
+            mobileNumber: account.mobileNumber ?? null,
+          });
+
+          const activePending = pendingWakeCalls.get(account.worldNumber);
+          if (activePending) {
+            sendJson(ws, {
+              type: 'wake:incoming_call',
+              callAttemptId: activePending.callAttemptId,
+              callId: activePending.callId,
+              from: activePending.callerNumber,
+              fromMobile: activePending.callerMobile,
+              fromName: activePending.callerName,
+            });
+          }
+          return;
+        }
+
         if (type === 'auth') {
           const ticketToken = typeof msg.ticket === 'string' ? msg.ticket : '';
           const forceTakeover = Boolean(msg.forceTakeover);
@@ -1782,6 +1924,43 @@ async function startServer() {
             worldNumber: ticket.worldNumber,
             mobileNumber: account.mobileNumber ?? null,
           });
+
+          // Deliver any pending wake-up call immediately once WebView connects
+          const pendingWake = pendingWakeCalls.get(ticket.worldNumber);
+          if (pendingWake) {
+            clearTimeout(pendingWake.timeoutHandle);
+            pendingWakeCalls.delete(ticket.worldNumber);
+            const callerSession = onlineClients.get(pendingWake.callerNumber);
+            if (callerSession && callerSession.inCallWith === ticket.worldNumber) {
+              boundSession.inCallWith = pendingWake.callerNumber;
+              boundSession.activeCallId = pendingWake.callId;
+              boundSession.callStartedAt = pendingWake.startedAtMs;
+              boundSession.callAnsweredAt = null;
+
+              sendJson(ws, {
+                type: 'call:incoming',
+                from: pendingWake.callerNumber,
+                fromMobile: pendingWake.callerMobile,
+                fromName: pendingWake.callerName,
+                callId: pendingWake.callId,
+                sdp: pendingWake.sdp,
+              });
+
+              for (const candidate of pendingWake.pendingCandidates) {
+                sendJson(ws, {
+                  type: 'call:ice-candidate',
+                  from: pendingWake.callerNumber,
+                  candidate,
+                });
+              }
+
+              sendWakeSignal(ticket.worldNumber, {
+                type: 'wake:handoff',
+                callAttemptId: pendingWake.callAttemptId,
+              });
+            }
+          }
+
           broadcastAdminSnapshot();
           return;
         }
@@ -1802,6 +1981,49 @@ async function startServer() {
           return;
         }
 
+        return;
+      }
+
+      if (boundWakeWorldNumber) {
+        if (type === 'ping') {
+          sendJson(ws, { type: 'pong' });
+          return;
+        }
+        if (type === 'wake:reject') {
+          const pending = pendingWakeCalls.get(boundWakeWorldNumber);
+          if (!pending) return;
+          const requestedId =
+            typeof msg.callAttemptId === 'string' ? msg.callAttemptId : '';
+          if (requestedId && requestedId !== pending.callAttemptId) return;
+
+          clearTimeout(pending.timeoutHandle);
+          pendingWakeCalls.delete(boundWakeWorldNumber);
+
+          await updateCallLog(pending.callId, {
+            status: 'rejected',
+            endedAt: new Date(),
+            durationSeconds: 0,
+          });
+
+          const callerSession = onlineClients.get(pending.callerNumber);
+          if (callerSession && callerSession.inCallWith === boundWakeWorldNumber) {
+            callerSession.inCallWith = null;
+            callerSession.activeCallId = null;
+            callerSession.callStartedAt = null;
+            callerSession.callAnsweredAt = null;
+            sendJson(callerSession.ws, {
+              type: 'call:rejected',
+              from: boundWakeWorldNumber,
+            });
+          }
+
+          sendWakeSignal(boundWakeWorldNumber, {
+            type: 'wake:cancel',
+            callAttemptId: pending.callAttemptId,
+            missed: false,
+          });
+          broadcastAdminSnapshot();
+        }
         return;
       }
 
@@ -1907,6 +2129,114 @@ async function startServer() {
 
         const targetSession = onlineClients.get(target);
         if (!targetSession) {
+          // Check if target has an active Android background wake-up listener
+          const wakeSet = wakeClients.get(target);
+          const hasOpenWakeSocket = Boolean(
+            wakeSet && Array.from(wakeSet).some((s) => s.readyState === WebSocket.OPEN)
+          );
+
+          if (hasOpenWakeSocket) {
+            if (pendingWakeCalls.has(target)) {
+              await createCallLog({
+                callerNumber: boundSession.worldNumber,
+                calleeNumber: target,
+                status: 'busy',
+              });
+              sendJson(ws, {
+                type: 'call:busy',
+                to: target,
+                message: 'Ligne occupée : un appel est déjà en cours de présentation.',
+              });
+              broadcastAdminSnapshot();
+              return;
+            }
+
+            const callLog = await createCallLog({
+              callerNumber: boundSession.worldNumber,
+              calleeNumber: target,
+              status: 'ringing',
+            });
+
+            const startedAtMs = Date.now();
+            const callAttemptId = crypto.randomBytes(12).toString('hex');
+            boundSession.inCallWith = target;
+            boundSession.activeCallId = callLog.id;
+            boundSession.callStartedAt = startedAtMs;
+            boundSession.callAnsweredAt = null;
+
+            const callerMobile = callerAccount?.mobileNumber ?? null;
+            const callerName = callerAccount?.displayName ?? null;
+
+            const timeoutHandle = setTimeout(async () => {
+              const currentPending = pendingWakeCalls.get(target);
+              if (!currentPending || currentPending.callAttemptId !== callAttemptId) {
+                return;
+              }
+              pendingWakeCalls.delete(target);
+
+              await updateCallLog(callLog.id, {
+                status: 'missed',
+                endedAt: new Date(),
+                durationSeconds: 0,
+              }).catch(() => undefined);
+
+              const callerSess = onlineClients.get(currentPending.callerNumber);
+              if (callerSess && callerSess.inCallWith === target) {
+                callerSess.inCallWith = null;
+                callerSess.activeCallId = null;
+                callerSess.callStartedAt = null;
+                callerSess.callAnsweredAt = null;
+                sendJson(callerSess.ws, {
+                  type: 'call:unavailable',
+                  to: target,
+                  reason: 'offline',
+                  message: 'Aucune réponse du correspondant.',
+                });
+              }
+
+              sendWakeSignal(target, {
+                type: 'wake:cancel',
+                callAttemptId,
+                missed: true,
+                callerLabel: callerName || callerMobile || currentPending.callerNumber,
+              });
+              broadcastAdminSnapshot();
+            }, 30_000);
+
+            pendingWakeCalls.set(target, {
+              callAttemptId,
+              callId: callLog.id,
+              callerNumber: boundSession.worldNumber,
+              callerMobile,
+              callerName,
+              calleeNumber: target,
+              sdp,
+              pendingCandidates: [],
+              startedAtMs,
+              timeoutHandle,
+            });
+
+            sendWakeSignal(target, {
+              type: 'wake:incoming_call',
+              callAttemptId,
+              callId: callLog.id,
+              from: boundSession.worldNumber,
+              fromMobile: callerMobile,
+              fromName: callerName,
+            });
+
+            sendJson(ws, {
+              type: 'call:ringing',
+              to: target,
+              toMobile: targetAccount.mobileNumber ?? null,
+              toName: targetAccount.displayName ?? null,
+              callId: callLog.id,
+            });
+
+            broadcastAdminSnapshot();
+            return;
+          }
+
           // Optionally send FCM background wake-up push if device registered token
           const fcmKey = (process.env.FCM_SERVER_KEY || '').trim();
           if (targetAccount.fcmToken && fcmKey) {
@@ -2057,6 +2387,15 @@ async function startServer() {
             from: boundSession.worldNumber,
             candidate: msg.candidate,
           });
+        } else {
+          const pendingWake = pendingWakeCalls.get(target);
+          if (
+            pendingWake &&
+            pendingWake.callerNumber === boundSession.worldNumber &&
+            pendingWake.pendingCandidates.length < 40
+          ) {
+            pendingWake.pendingCandidates.push(msg.candidate);
+          }
         }
         return;
       }
@@ -2113,6 +2452,15 @@ async function startServer() {
       if (isAdminSocket) {
         adminSockets.delete(ws);
         return;
+      }
+      if (boundWakeWorldNumber) {
+        const set = wakeClients.get(boundWakeWorldNumber);
+        if (set) {
+          set.delete(ws);
+          if (set.size === 0) {
+            wakeClients.delete(boundWakeWorldNumber);
+          }
+        }
       }
       if (boundSession) {
         const current = onlineClients.get(boundSession.worldNumber);

@@ -103,7 +103,9 @@ export function ActiveCallOverlay({
   const isNotFound = callEndInfo?.reason === 'not_found';
 
   const statusLabel = isEnded
-    ? callEndInfo?.title || 'Appel terminé'
+    ? callEndInfo?.hasVoiceNotice
+      ? 'Annonce vocale'
+      : callEndInfo?.title || 'Appel terminé'
     : callState === 'incoming'
       ? 'Appel vocal entrant...'
       : callState === 'calling'
@@ -199,15 +201,16 @@ export function ActiveCallOverlay({
           {statusLabel}
         </p>
 
-        {isEnded && callEndInfo?.message && (
+        {isEnded && callEndInfo?.hasVoiceNotice && (
           <div
-            className={`mt-4 w-full rounded-2xl border px-4 py-3.5 text-sm leading-relaxed ${
+            className={`mt-4 inline-flex items-center justify-center gap-2 rounded-full border px-4 py-2 text-xs font-semibold ${
               isNotFound
-                ? 'border-amber-400/30 bg-amber-500/10 text-amber-100'
-                : 'border-white/15 bg-white/10 text-slate-100'
+                ? 'border-amber-400/30 bg-amber-500/10 text-amber-200'
+                : 'border-white/15 bg-white/10 text-blue-200'
             }`}
           >
-            {callEndInfo.message}
+            <Volume2 className="h-4 w-4 animate-pulse" />
+            <span>Message vocal en cours</span>
           </div>
         )}
       </div>

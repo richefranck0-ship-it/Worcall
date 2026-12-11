@@ -219,8 +219,8 @@ export function DialpadView({
                   C’est votre propre numéro
                 </p>
               ) : activeTargetStatus.isSuspended ? (
-                <p className="text-xs font-medium text-red-600">
-                  Ce numéro est temporairement indisponible
+                <p className="text-xs font-medium text-slate-500">
+                  Utilisateur NETCALL
                 </p>
               ) : activeTargetStatus.isFriend ? (
                 <p
@@ -236,10 +236,10 @@ export function DialpadView({
                     }`}
                   />
                   {activeTargetStatus.isBusy
-                    ? 'Ami NETCALL · Ligne occupée'
+                    ? 'Ami NETCALL · En communication'
                     : activeTargetStatus.isOnline
                       ? 'Ami NETCALL · En ligne'
-                      : 'Ami NETCALL · Statut hors ligne ou masqué'}
+                      : 'Ami NETCALL'}
                 </p>
               ) : (
                 <p className="inline-flex items-center justify-center gap-1.5 text-xs font-semibold text-[#1D6BFF]">
@@ -250,8 +250,8 @@ export function DialpadView({
                 </p>
               )
             ) : (
-              <p className="text-xs font-medium text-slate-500">
-                Ce numéro n’utilise pas NETCALL (appels NETCALL uniquement)
+              <p className="text-xs font-medium text-slate-400">
+                Appels vocaux NETCALL via Internet
               </p>
             )
           ) : !matchedContact && normalized.length > 0 && !isTargetValid ? (

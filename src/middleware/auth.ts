@@ -18,6 +18,7 @@ export interface AdminAuthRequest extends Request {
 
 export interface DeviceAuthRequest extends Request {
   worldNumber?: string;
+  deviceTokenHash?: string;
 }
 
 export const requireAdminAuth = async (
@@ -96,6 +97,7 @@ export const requireDeviceAuth = async (
     }
 
     req.worldNumber = account.worldNumber;
+    req.deviceTokenHash = account.deviceTokenHash;
     next();
   } catch (error) {
     console.error('Device auth verification failed:', error);

@@ -6,6 +6,7 @@ export interface CallEndInfo {
   reason: 'not_found' | 'offline' | 'busy' | 'rejected' | 'blocked' | 'suspended' | 'error';
   title: string;
   message: string;
+  hasVoiceNotice?: boolean;
 }
 
 export interface Contact {
@@ -130,6 +131,10 @@ export interface NetCallAndroidBridge {
   requestNativePermissions?: () => void;
   requestBatteryOptimizationExemption?: () => void;
   getFcmToken?: () => string;
+  syncSession?: (worldNumber: string, wakeToken: string) => void;
+  consumePendingAction?: () => string;
+  speak?: (text: string) => void;
+  stopSpeaking?: () => void;
 }
 
 declare global {

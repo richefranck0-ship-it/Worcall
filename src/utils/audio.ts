@@ -140,6 +140,7 @@ class SoundEngine {
   private ringtoneTimer: number | null = null;
   private ringbackTimer: number | null = null;
   private previewTimer: number | null = null;
+  private voiceDelayTimer: number | null = null;
   private ringtoneAudio: HTMLAudioElement | null = null;
   private ringtoneUrlCache = new Map<RingtoneStyle, string>();
   private unlocked = false;
@@ -165,6 +166,13 @@ class SoundEngine {
     const ctx = this.ensureContext();
     if (ctx && ctx.state === 'suspended') {
       ctx.resume().catch(() => undefined);
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.getVoices();
+      } catch {
+        // Ignore speechSynthesis pre-warm errors
+      }
     }
     this.unlocked = true;
   }
@@ -350,7 +358,92 @@ class SoundEngine {
     osc.stop(now + 0.26);
   }
 
+  private playUnavailableCarrierSignal() {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const tones = [950, 1400, 1800];
+    tones.forEach((freq, idx) => {
+      const start = ctx.currentTime + idx * 0.11;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.001, start);
+      gain.gain.linearRampToValueAtTime(0.11, start + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.09);
+      gain.connect(ctx.destination);
+
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, start);
+      osc.connect(gain);
+      osc.start(start);
+      osc.stop(start + 0.095);
+    });
+  }
+
+  public speakUnavailableNotice(text: string) {
+    this.stopVoiceAnnouncement();
+    this.unlock();
+    this.playUnavailableCarrierSignal();
+
+    const speakNow = () => {
+      if (
+        typeof window !== 'undefined' &&
+        typeof window.NetCallAndroid?.speak === 'function'
+      ) {
+        window.NetCallAndroid.speak(text);
+        return;
+      }
+
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+          const utterance = new SpeechSynthesisUtterance(text);
+          utterance.lang = 'fr-FR';
+          utterance.rate = 0.96;
+          utterance.pitch = 1.0;
+          utterance.volume = 1.0;
+          const voices = window.speechSynthesis.getVoices();
+          const frVoice =
+            voices.find((v) => v.lang.toLowerCase().startsWith('fr-fr')) ||
+            voices.find((v) => v.lang.toLowerCase().startsWith('fr'));
+          if (frVoice) {
+            utterance.voice = frVoice;
+          }
+          window.speechSynthesis.speak(utterance);
+        } catch {
+          // Ignore browser speechSynthesis errors
+        }
+      }
+    };
+
+    this.voiceDelayTimer = window.setTimeout(() => {
+      this.voiceDelayTimer = null;
+      speakNow();
+    }, 340);
+  }
+
+  public stopVoiceAnnouncement() {
+    if (this.voiceDelayTimer !== null) {
+      clearTimeout(this.voiceDelayTimer);
+      this.voiceDelayTimer = null;
+    }
+    if (typeof window !== 'undefined') {
+      try {
+        window.NetCallAndroid?.stopSpeaking?.();
+      } catch {
+        // Ignore bridge error
+      }
+      if ('speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // Ignore speech cancel error
+        }
+      }
+    }
+  }
+
   public stopAllCallTones() {
+    this.stopVoiceAnnouncement();
     if (this.previewTimer !== null) {
       clearTimeout(this.previewTimer);
       this.previewTimer = null;

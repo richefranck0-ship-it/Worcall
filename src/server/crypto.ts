@@ -95,3 +95,36 @@ export function timingSafeHexEquals(a: string, b: string): boolean {
   if (bufA.length !== bufB.length) return false;
   return crypto.timingSafeEqual(bufA, bufB);
 }
+
+export function generateWakeToken(
+  worldNumber: string,
+  deviceTokenHash: string
+): string {
+  const sig = crypto
+    .createHmac('sha256', deviceTokenHash)
+    .update(`wake:${worldNumber}`)
+    .digest('hex');
+  return `${worldNumber}.${sig}`;
+}
+
+export function parseWakeToken(
+  rawToken: string | undefined
+): { worldNumber: string; sig: string } | null {
+  if (!rawToken) return null;
+  const parts = rawToken.trim().split('.');
+  if (parts.length !== 2) return null;
+  const [worldNumber, sig] = parts;
+  if (!/^\d{6,10}[A-Z]$/.test(worldNumber)) return null;
+  if (!/^[a-f0-9]{64}$/.test(sig)) return null;
+  return { worldNumber, sig };
+}
+
+export function verifyWakeToken(
+  rawToken: string | undefined,
+  expectedDeviceTokenHash: string
+): boolean {
+  const parsed = parseWakeToken(rawToken);
+  if (!parsed) return false;
+  const expected = generateWakeToken(parsed.worldNumber, expectedDeviceTokenHash);
+  return timingSafeHexEquals(`${parsed.worldNumber}.${parsed.sig}`, expected);
+}
